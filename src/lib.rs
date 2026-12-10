@@ -143,6 +143,7 @@ use lightning::ln::msgs::SocketAddress;
 use lightning::routing::gossip::NodeAlias;
 use lightning::util::persist::KVStoreSync;
 use lightning_background_processor::process_events_async;
+use lightning_types::payment::PaymentHash;
 use liquidity::{LSPS1Liquidity, LiquiditySource};
 use logger::{log_debug, log_error, log_info, log_trace, log_warn, LdkLogger, Logger};
 use payment::asynchronous::om_mailbox::OnionMessageMailbox;
@@ -155,8 +156,8 @@ use peer_store::{PeerInfo, PeerStore};
 use rand::Rng;
 use runtime::Runtime;
 use types::{
-	Broadcaster, BumpTransactionEventHandler, ChainMonitor, ChannelManager, Graph, KeysManager,
-	OnionMessenger, PaymentStore, PeerManager, Router, Scorer, Sweeper, Wallet,
+	Broadcaster, BumpTransactionEventHandler, ChainMonitor, ChannelManager, Graph, HeldHtlcMap,
+	KeysManager, OnionMessenger, PaymentStore, PeerManager, Router, Scorer, Sweeper, Wallet,
 };
 pub use types::{
 	ChannelDetails, CustomTlvRecord, DynStore, PeerDetails, SyncAndAsyncKVStore, UserChannelId,
@@ -186,6 +187,10 @@ pub struct Node {
 	fee_estimator: Arc<OnchainFeeEstimator>,
 	event_queue: Arc<EventQueue<Arc<Logger>>>,
 	channel_manager: Arc<ChannelManager>,
+	/// HTLC yang dicegat dan sedang ditahan (payment hash → intercept id),
+	/// diisi `EventHandler` saat `HTLCIntercepted` tiba. Dipakai
+	/// [`Node::fail_held_htlc`].
+	held_htlcs: HeldHtlcMap,
 	chain_monitor: Arc<ChainMonitor>,
 	output_sweeper: Arc<Sweeper>,
 	peer_manager: Arc<PeerManager>,
@@ -594,6 +599,7 @@ impl Node {
 			Arc::clone(&self.runtime),
 			Arc::clone(&self.logger),
 			Arc::clone(&self.config),
+			Arc::clone(&self.held_htlcs),
 		));
 
 		// Setup background processing
@@ -1044,6 +1050,34 @@ impl Node {
 	/// Retrieve a list of known channels.
 	pub fn list_channels(&self) -> Vec<ChannelDetails> {
 		self.channel_manager.list_channels().into_iter().map(|c| c.into()).collect()
+	}
+
+	/// Gagalkan (fail-back) semua HTLC yang sedang ditahan (intercepted)
+	/// untuk `payment_hash` yang diberikan.
+	///
+	/// Jalan keluar off-chain untuk pembayaran JIT yang tertahan karena
+	/// penerima tak kunjung terkoneksi: LSP mengirim `update_fail_htlc`
+	/// ke belakang sepanjang rute (tanpa transaksi on-chain), pengirim
+	/// melihat pembayaran "Gagal" dan dananya kembali. Setelah di-fail-kan,
+	/// pembayaran itu tidak bisa lagi berhasil — pengirim harus membayar
+	/// ulang dengan invoice baru.
+	///
+	/// Mengembalikan jumlah HTLC yang berhasil di-fail-kan; 0 berarti tidak
+	/// ada HTLC tertahan untuk hash itu (sudah ter-forward, sudah gagal,
+	/// tidak pernah dicegat, atau dicegat sebelum proses ini berjalan —
+	/// peta hanya mencatat HTLC yang dicegat sejak proses berjalan).
+	pub fn fail_held_htlc(&self, payment_hash: PaymentHash) -> usize {
+		let intercept_ids = match self.held_htlcs.lock().unwrap().remove(&payment_hash) {
+			Some(ids) => ids,
+			None => return 0,
+		};
+		let mut failed = 0;
+		for intercept_id in intercept_ids {
+			if self.channel_manager.fail_intercepted_htlc(intercept_id).is_ok() {
+				failed += 1;
+			}
+		}
+		failed
 	}
 
 	/// Connect to a node on the peer-to-peer network.

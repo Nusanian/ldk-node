@@ -116,6 +116,32 @@ Baris-baris berikut harus muncul di `server.log` instance:
   sebelum restart. Node_id berubah berarti seed/direktori salah:
   berhenti dan periksa sebelum melayani apa pun.
 
+## Fail-cepat HTLC tertahan (endpoint kendali)
+
+Endpoint kendali (`X-LSP-CTRL-TOKEN`, loopback saja, port 19738 testnet /
+19739 mainnet) untuk me-fail-kan HTLC JIT yang tertahan karena penerima
+tak kunjung terkoneksi — jalan keluar off-chain, tanpa menunggu jaring
+pengaman CLTV berbasis blok:
+
+```bash
+curl -s -X POST http://127.0.0.1:19739/fail-held-htlc \
+  -H "X-LSP-CTRL-TOKEN: $LSP_CTRL_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"payment_hash": "<64 heks dari HP pengirim>"}'
+```
+
+- `200 {"ok": true, "failed_htlcs": N, "payment_hash": "..."}` — N HTLC
+  berhasil di-fail-kan; pengirim melihat "Gagal" dan dananya kembali.
+- `404 {"error": "not_held"}` — tidak ada HTLC tertahan untuk hash itu
+  (sudah ter-forward, sudah gagal, atau dicegat sebelum proses ini
+  berjalan — peta hanya mencatat HTLC yang dicegat sejak proses berjalan).
+- `400 {"error": "bad_payment_hash"}` — hash bukan 64 karakter heks.
+
+Peringatan: sesudah di-fail-kan, pembayaran itu **tidak bisa lagi
+berhasil** — pengirim harus bayar ulang dengan invoice baru. Pakai hanya
+bila penerima memang sudah tidak bisa menerima pembayaran itu (mis.
+penerima sudah ganti invoice / pembayaran sudah terlalu lama tertahan).
+
 ## Referensi
 
 - Seluruh variabel `LSP_*` beserta bawaan dan artinya didokumentasikan

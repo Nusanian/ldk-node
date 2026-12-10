@@ -5,6 +5,7 @@
 // http://opensource.org/licenses/MIT>, at your option. You may not use this file except in
 // accordance with one or both of these licenses.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
@@ -13,6 +14,7 @@ use bitcoin::OutPoint;
 use lightning::chain::chainmonitor;
 use lightning::impl_writeable_tlv_based;
 use lightning::ln::channel_state::ChannelDetails as LdkChannelDetails;
+use lightning::ln::channelmanager::InterceptId;
 use lightning::ln::msgs::{RoutingMessageHandler, SocketAddress};
 use lightning::ln::peer_handler::IgnoringMessageHandler;
 use lightning::ln::types::ChannelId;
@@ -26,6 +28,7 @@ use lightning::util::sweep::OutputSweeper;
 use lightning_block_sync::gossip::{GossipVerifier, UtxoSource};
 use lightning_liquidity::utils::time::DefaultTimeProvider;
 use lightning_net_tokio::SocketDescriptor;
+use lightning_types::payment::PaymentHash;
 
 use crate::chain::ChainSource;
 use crate::config::ChannelConfig;
@@ -129,6 +132,18 @@ pub(crate) type ChannelManager = lightning::ln::channelmanager::ChannelManager<
 	Arc<MessageRouter>,
 	Arc<Logger>,
 >;
+
+/// HTLC yang dicegat dan sedang ditahan (payment hash → intercept id).
+///
+/// Diisi `EventHandler` saat event `HTLCIntercepted` tiba. Dipakai
+/// `Node::fail_held_htlc` (endpoint fail-cepat LSP) dan kelak observabilitas
+/// penahan (pemicu FCM). Entri basi (HTLC sudah ter-forward / gagal lewat
+/// jalur lain) dibiarkan: `fail_intercepted_htlc` menolak intercept id yang
+/// tak lagi tertahan, dan `fail_held_htlc` menghapus entri yang berhasil
+/// di-fail. Peta ini hanya hidup di memori: sesudah restart proses, peta
+/// kosong sampai ada HTLC baru yang dicegat (HTLC lama tetap tertahan di
+/// `ChannelManager` dan tetap di-fail-back otomatis oleh jaring CLTV).
+pub(crate) type HeldHtlcMap = Arc<Mutex<HashMap<PaymentHash, Vec<InterceptId>>>>;
 
 pub(crate) type Broadcaster = crate::tx_broadcaster::TransactionBroadcaster<Arc<Logger>>;
 

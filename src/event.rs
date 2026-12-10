@@ -48,7 +48,7 @@ use crate::payment::store::{
 	PaymentDetails, PaymentDetailsUpdate, PaymentDirection, PaymentKind, PaymentStatus,
 };
 use crate::runtime::Runtime;
-use crate::types::{CustomTlvRecord, DynStore, OnionMessenger, PaymentStore, Sweeper, Wallet};
+use crate::types::{CustomTlvRecord, DynStore, HeldHtlcMap, OnionMessenger, PaymentStore, Sweeper, Wallet};
 use crate::{
 	hex_utils, BumpTransactionEventHandler, ChannelManager, Error, Graph, PeerInfo, PeerStore,
 	UserChannelId,
@@ -482,6 +482,9 @@ where
 	wallet: Arc<Wallet>,
 	bump_tx_event_handler: Arc<BumpTransactionEventHandler>,
 	channel_manager: Arc<ChannelManager>,
+	/// HTLC yang dicegat dan sedang ditahan (payment hash → intercept id),
+	/// dibagikan dengan [`Node`] untuk `fail_held_htlc`.
+	held_htlcs: HeldHtlcMap,
 	connection_manager: Arc<ConnectionManager<L>>,
 	output_sweeper: Arc<Sweeper>,
 	network_graph: Arc<Graph>,
@@ -509,13 +512,14 @@ where
 		payment_store: Arc<PaymentStore>, peer_store: Arc<PeerStore<L>>,
 		static_invoice_store: Option<StaticInvoiceStore>, onion_messenger: Arc<OnionMessenger>,
 		om_mailbox: Option<Arc<OnionMessageMailbox>>, runtime: Arc<Runtime>, logger: L,
-		config: Arc<Config>,
+		config: Arc<Config>, held_htlcs: HeldHtlcMap,
 	) -> Self {
 		Self {
 			event_queue,
 			wallet,
 			bump_tx_event_handler,
 			channel_manager,
+			held_htlcs,
 			connection_manager,
 			output_sweeper,
 			network_graph,
@@ -1539,6 +1543,17 @@ where
 				payment_hash,
 				..
 			} => {
+				// Catat peta payment hash → intercept id supaya operator
+				// bisa me-fail-kan HTLC tertahan lewat endpoint fail-cepat
+				// (dan kelak observabilitas penahan / pemicu FCM): intercept
+				// id berasal dari shared secret onion dan tidak bisa
+				// dihitung dari payment hash saja.
+				self.held_htlcs
+					.lock()
+					.unwrap()
+					.entry(payment_hash)
+					.or_default()
+					.push(intercept_id);
 				if let Some(liquidity_source) = self.liquidity_source.as_ref() {
 					liquidity_source
 						.handle_htlc_intercepted(

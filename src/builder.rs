@@ -1832,6 +1832,7 @@ fn build_with_store_internal(
 		fee_estimator,
 		event_queue,
 		channel_manager,
+		held_htlcs: Arc::new(Mutex::new(HashMap::new())),
 		chain_monitor,
 		output_sweeper,
 		peer_manager,

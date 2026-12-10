@@ -36,6 +36,14 @@
 //!                    pertama atau saat channel tutup; alarm bersifat advis.
 //!   LSP_PROMISE_SECRET - hex 32 byte untuk promise_secret LSPS2
 //!   LSP_ALIAS      - alias node (opsional, default "NUX-LSP-testnet")
+//!   LSP_CTRL_LISTEN - alamat bind API kendali HTTP mesin sewa channel
+//!                    (bawaan "127.0.0.1:19738"). HANYA alamat loopback
+//!                    (127.0.0.1 / [::1]) diterima; alamat lain ditolak
+//!                    dan API nonaktif.
+//!   LSP_CTRL_TOKEN - token akses API kendali (header X-LSP-CTRL-TOKEN).
+//!                    TANPA env ini, API kendali NONAKTIF total (tidak
+//!                    ada thread, tidak ada port — perilaku lama tidak
+//!                    berubah). Lihat "API kendali" di akhir file.
 //!
 //! Dijalankan: cargo run --example lsp_server
 use ldk_node::bitcoin::Network;
@@ -130,7 +138,7 @@ fn main() {
 	println!("[lsp] batas funding channel masuk: {} nusan", max_funding_nusan);
 	builder.set_liquidity_provider_lsps2(service_config);
 
-	let node = builder.build().expect("[lsp] build gagal");
+	let node = std::sync::Arc::new(builder.build().expect("[lsp] build gagal"));
 	let fund_addr = node.onchain_payment().new_address().expect("[lsp] new_address gagal");
 	println!("[lsp] FUNDING_ADDRESS: {}", fund_addr);
 	// node_id dicetak SEBELUM start: start() bisa gagal bila electrum belum
@@ -139,6 +147,28 @@ fn main() {
 	println!("[lsp] node_id={}", node.node_id());
 	node.start().expect("[lsp] start gagal");
 	println!("[lsp] melayani LSPS2, Ctrl+C untuk berhenti");
+
+	// API kendali HTTP minimal untuk mesin sewa channel (lihat akhir file).
+	// Aktif hanya bila LSP_CTRL_TOKEN diisi; tanpa token, tidak ada thread
+	// dan tidak ada port — perilaku lama tidak berubah.
+	match std::env::var("LSP_CTRL_TOKEN") {
+		Ok(t) if !t.trim().is_empty() => {
+			let token = t.trim().to_string();
+			let listen = env("LSP_CTRL_LISTEN", "127.0.0.1:19738");
+			match ctrl_listen_addr(&listen) {
+				Some(addr) => {
+					let ctrl_node = std::sync::Arc::clone(&node);
+					std::thread::spawn(move || ctrl_serve(ctrl_node, addr, token));
+					println!("[lsp] API kendali aktif di {}", listen);
+				},
+				None => println!(
+					"[lsp] PERINGATAN: API kendali NONAKTIF — LSP_CTRL_LISTEN={:?} bukan alamat loopback (hanya 127.0.0.1 / [::1] diizinkan)",
+					listen
+				),
+			}
+		},
+		_ => println!("[lsp] API kendali NONAKTIF (LSP_CTRL_TOKEN tidak diisi)"),
+	}
 
 	// Uji: buka channel ke peer jika diminta via LSP_PEER_OPEN=node_id@host:port:sats:push_msat
 	// LSP_PEER_OPEN_ANNOUNCED=1 -> channel ANNOUNCED (publik, masuk graf) via
@@ -423,4 +453,564 @@ fn main() {
 	}
 
 	node.stop().ok();
+}
+
+// =====================================================================
+// API kendali HTTP minimal untuk mesin sewa channel (localhost saja).
+//
+// Aktif hanya bila LSP_CTRL_TOKEN diisi. Tanpa token, tidak ada thread
+// dan tidak ada port — perilaku lama (JIT, pay-file, stop-file,
+// LSP_PEER_OPEN) tidak berubah.
+//
+//   LSP_CTRL_LISTEN - alamat bind, bawaan "127.0.0.1:19738". HANYA alamat
+//                     loopback (127.0.0.1 / [::1]) diterima; alamat lain
+//                     ditolak dan API nonaktif.
+//   LSP_CTRL_TOKEN  - token akses; semua endpoint wajib mengirim header
+//                     "X-LSP-CTRL-TOKEN" yang sama.
+//
+// Endpoint (semua JSON):
+//   GET  /sehat                  -> {"ok":true,"node_id":"..."}
+//   POST /invoice                {amount_msat, description?, expiry_secs?}
+//                                -> {"invoice":"...","payment_hash":"..."}
+//   GET  /invoice/{payment_hash} -> {"status":"pending"|"succeeded"|"failed",
+//                                    "amount_msat":...} (404 bila belum ada)
+//   POST /open-channel           {peer_id, addr?, capacity_sats, push_msat?}
+//                                -> {"user_channel_id":"...","peer_id":"..."}
+//                                (channel PRIVAT, seperti LSP_PEER_OPEN)
+//   GET  /channels               -> {"channels":[{user_channel_id,
+//                                    channel_id, counterparty_node_id,
+//                                    channel_value_sats, confirmations,
+//                                    confirmations_required, is_channel_ready,
+//                                    is_usable, is_outbound,
+//                                    outbound_capacity_msat,
+//                                    inbound_capacity_msat}]}
+//   POST /close-channel          {user_channel_id, counterparty_node_id?,
+//                                 force?} -> {"ok":true}
+//   GET  /balances               -> {"total_onchain_balance_sats":...,
+//                                    "spendable_onchain_balance_sats":...,
+//                                    "total_anchor_channels_reserve_sats":...}
+//
+// Catatan open-channel vs HP (verifikasi source, 25 Nov 2026):
+// HP tidak bisa di-dial — pembeli harus sudah TERHUBUNG ke LSP dulu
+// (boot normal ELNUX sudah begitu). `Node::open_channel` memakai koneksi
+// yang sudah ada bila peer terhubung: `open_channel_inner`
+// (src/lib.rs:1102) memanggil `connect_peer_if_necessary`, yang langsung
+// Ok tanpa dial bila `peer_manager.peer_by_node_id()` menemukan peer
+// (src/connection.rs:40-48). Jalur JIT LSPS2 mengandalkan hal yang sama
+// dan justru GAGAL bila peer tidak terhubung (src/liquidity.rs:731-740).
+// Karena itu `addr` di endpoint ini OPSIONAL: bila peer sudah terhubung,
+// alamat soket aktif dari `list_peers()` dipakai (tidak pernah di-dial
+// selama koneksi hidup); bila peer belum terhubung dan `addr` tidak
+// diisi, endpoint mengembalikan 409 peer_not_connected tanpa mencoba
+// dial. Bila `addr` diisi, perilaku bawaan `open_channel` berlaku
+// (pakai koneksi lama bila ada, dial bila belum).
+//
+// Catatan channel_id: `ChannelDetails.channel_id` TIDAK persisten (berubah
+// sekali selama hidup channel) — kunci stabilnya `user_channel_id`.
+// `POST /open-channel` mengembalikan `user_channel_id`; `channel_id`
+// baru bermakna sesudah funding dinegosiasikan (lihat `GET /channels`).
+// =====================================================================
+
+fn ctrl_hex(bytes: &[u8]) -> String {
+	let mut s = String::with_capacity(bytes.len() * 2);
+	for b in bytes {
+		s.push_str(&format!("{:02x}", b));
+	}
+	s
+}
+
+fn ctrl_parse_hex32(s: &str) -> Option<[u8; 32]> {
+	let s = s.trim();
+	if s.len() != 64 || !s.chars().all(|c| c.is_ascii_hexdigit()) {
+		return None;
+	}
+	let mut out = [0u8; 32];
+	for i in 0..32 {
+		out[i] = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
+	}
+	Some(out)
+}
+
+/// Terima hanya alamat loopback; kembalikan None untuk yang lain
+/// (termasuk alamat yang tidak bisa di-parse).
+fn ctrl_listen_addr(listen: &str) -> Option<std::net::SocketAddr> {
+	let addr = std::net::SocketAddr::from_str(listen.trim()).ok()?;
+	if addr.ip().is_loopback() {
+		Some(addr)
+	} else {
+		None
+	}
+}
+
+fn ctrl_json(status: u16, body: serde_json::Value) -> (u16, String) {
+	(status, serde_json::to_string(&body).unwrap_or_else(|_| "{\"ok\":false}".to_string()))
+}
+
+fn ctrl_err(status: u16, code: &str, message: &str) -> (u16, String) {
+	ctrl_json(status, serde_json::json!({"ok": false, "error": code, "message": message}))
+}
+
+fn ctrl_parse_body(body: &[u8]) -> Result<serde_json::Value, (u16, String)> {
+	if body.is_empty() {
+		return Ok(serde_json::json!({}));
+	}
+	serde_json::from_slice(body)
+		.map_err(|e| ctrl_err(400, "bad_json", &format!("body JSON tidak valid: {}", e)))
+}
+
+fn ctrl_route(
+	node: &std::sync::Arc<ldk_node::Node>, method: &str, path: &str, body: &[u8],
+) -> (u16, String) {
+	match (method, path) {
+		("GET", "/sehat") => ctrl_json(
+			200,
+			serde_json::json!({"ok": true, "node_id": node.node_id().to_string()}),
+		),
+		("POST", "/invoice") => ctrl_create_invoice(node, body),
+		("GET", p) if p.starts_with("/invoice/") => {
+			ctrl_invoice_status(node, &p["/invoice/".len()..])
+		},
+		("POST", "/open-channel") => ctrl_open_channel(node, body),
+		("GET", "/channels") => ctrl_list_channels(node),
+		("POST", "/close-channel") => ctrl_close_channel(node, body),
+		("GET", "/balances") => ctrl_balances(node),
+		("POST", "/fail-held-htlc") => ctrl_fail_held_htlc(node, body),
+		_ => ctrl_err(404, "not_found", "endpoint tidak dikenal"),
+	}
+}
+
+fn ctrl_create_invoice(node: &std::sync::Arc<ldk_node::Node>, body: &[u8]) -> (u16, String) {
+	let v = match ctrl_parse_body(body) {
+		Ok(v) => v,
+		Err(e) => return e,
+	};
+	let amount_msat = match v.get("amount_msat").and_then(|x| x.as_u64()) {
+		Some(a) if a > 0 => a,
+		_ => return ctrl_err(400, "bad_amount", "amount_msat wajib diisi (>0)"),
+	};
+	let description = v
+		.get("description")
+		.and_then(|x| x.as_str())
+		.unwrap_or("Sewa channel ELNUX")
+		.to_string();
+	if description.is_empty() {
+		return ctrl_err(400, "bad_description", "description tidak boleh kosong");
+	}
+	let expiry_secs = v
+		.get("expiry_secs")
+		.and_then(|x| x.as_u64())
+		.unwrap_or(3600)
+		.clamp(60, 604_800) as u32;
+	let desc_inner = match ldk_node::lightning_invoice::Description::new(description) {
+		Ok(d) => d,
+		Err(_) => {
+			return ctrl_err(
+				400,
+				"bad_description",
+				"description terlalu panjang (maks 639 byte)",
+			);
+		},
+	};
+	let desc = ldk_node::lightning_invoice::Bolt11InvoiceDescription::Direct(desc_inner);
+	match node.bolt11_payment().receive(amount_msat, &desc, expiry_secs) {
+		Ok(invoice) => {
+			ctrl_json(
+				200,
+				serde_json::json!({
+					"invoice": invoice.to_string(),
+					"payment_hash": invoice.payment_hash().to_string(),
+				}),
+			)
+		},
+		Err(e) => ctrl_err(500, "invoice_failed", &format!("gagal membuat invoice: {:?}", e)),
+	}
+}
+
+fn ctrl_invoice_status(node: &std::sync::Arc<ldk_node::Node>, hash_hex: &str) -> (u16, String) {
+	let hash = match ctrl_parse_hex32(hash_hex) {
+		Some(h) => h,
+		None => {
+			return ctrl_err(400, "bad_hash", "payment_hash harus hex 64 karakter");
+		},
+	};
+	for p in node.list_payments() {
+		if p.id.0 == hash {
+			let status = match p.status {
+				ldk_node::payment::PaymentStatus::Pending => "pending",
+				ldk_node::payment::PaymentStatus::Succeeded => "succeeded",
+				ldk_node::payment::PaymentStatus::Failed => "failed",
+			};
+			return ctrl_json(
+				200,
+				serde_json::json!({"status": status, "amount_msat": p.amount_msat}),
+			);
+		}
+	}
+	ctrl_err(404, "not_found", "tidak ada pembayaran dengan hash itu (belum dibayar)")
+}
+
+/// Fail-cepat (off-chain) untuk HTLC JIT yang tertahan.
+///
+/// Body: `{"payment_hash": "<64 heks>"}` — hash dari HP pengirim (baris
+/// riwayat). Me-fail-kan SEMUA HTLC tertahan untuk hash itu (MPP bisa
+/// punya beberapa). 200 bila ≥1 berhasil di-fail-kan; 404 bila tidak ada
+/// HTLC tertahan untuk hash itu. Peringatan: sesudah di-fail-kan,
+/// pembayaran itu tidak bisa lagi berhasil — pengirim harus bayar ulang
+/// dengan invoice baru. Hanya mencatat HTLC yang dicegat sejak proses
+/// ini berjalan (lihat `HeldHtlcMap` di `src/types.rs`).
+fn ctrl_fail_held_htlc(node: &std::sync::Arc<ldk_node::Node>, body: &[u8]) -> (u16, String) {
+	let v = match ctrl_parse_body(body) {
+		Ok(v) => v,
+		Err(e) => return e,
+	};
+	let hash_hex = match v.get("payment_hash").and_then(|x| x.as_str()) {
+		Some(s) if !s.trim().is_empty() => s.trim(),
+		_ => {
+			return ctrl_err(
+				400,
+				"bad_payment_hash",
+				"payment_hash wajib diisi (64 karakter heks)",
+			)
+		},
+	};
+	let hash_bytes = match ctrl_parse_hex32(hash_hex) {
+		Some(b) => b,
+		None => {
+			return ctrl_err(
+				400,
+				"bad_payment_hash",
+				"payment_hash harus 64 karakter heks",
+			)
+		},
+	};
+	let payment_hash = ldk_node::lightning_types::payment::PaymentHash(hash_bytes);
+	let failed = node.fail_held_htlc(payment_hash);
+	if failed == 0 {
+		return ctrl_err(
+			404,
+			"not_held",
+			"tidak ada HTLC tertahan untuk payment_hash itu (sudah ter-forward / gagal / dicegat sebelum proses berjalan)",
+		);
+	}
+	ctrl_json(
+		200,
+		serde_json::json!({
+			"ok": true,
+			"failed_htlcs": failed,
+			"payment_hash": hash_hex,
+		}),
+	)
+}
+
+fn ctrl_open_channel(node: &std::sync::Arc<ldk_node::Node>, body: &[u8]) -> (u16, String) {
+	let v = match ctrl_parse_body(body) {
+		Ok(v) => v,
+		Err(e) => return e,
+	};
+	let peer_id = match v
+		.get("peer_id")
+		.and_then(|x| x.as_str())
+		.and_then(|s| ldk_node::bitcoin::secp256k1::PublicKey::from_str(s).ok())
+	{
+		Some(pk) => pk,
+		None => {
+			return ctrl_err(400, "bad_peer_id", "peer_id harus hex 66 karakter (node id)");
+		},
+	};
+	let capacity_sats = match v.get("capacity_sats").and_then(|x| x.as_u64()) {
+		Some(c) if c > 0 => c,
+		_ => return ctrl_err(400, "bad_capacity", "capacity_sats wajib diisi (>0)"),
+	};
+	let push_msat = v.get("push_msat").and_then(|x| x.as_u64()).unwrap_or(0);
+	// Alamat: bila diisi, pakai itu; bila tidak, peer WAJIB sudah terhubung
+	// dan alamat soket aktifnya dipakai (tidak pernah di-dial — lihat
+	// catatan di atas).
+	let addr = match v.get("addr").and_then(|x| x.as_str()) {
+		Some(a) => match SocketAddress::from_str(a) {
+			Ok(sa) => sa,
+			Err(_) => return ctrl_err(400, "bad_addr", "addr harus host:port"),
+		},
+		None => match node
+			.list_peers()
+			.into_iter()
+			.find(|p| p.node_id == peer_id && p.is_connected)
+		{
+			Some(p) => p.address,
+			None => {
+				return ctrl_err(
+					409,
+					"peer_not_connected",
+					"peer belum terhubung ke LSP (HP harus boot dan terhubung dulu); addr tidak diisi sehingga tidak ada yang bisa di-dial",
+				);
+			},
+		},
+	};
+	match node.open_channel(peer_id, addr, capacity_sats, Some(push_msat), None) {
+		Ok(user_channel_id) => ctrl_json(
+			200,
+			serde_json::json!({
+				"user_channel_id": user_channel_id.0.to_string(),
+				"peer_id": peer_id.to_string(),
+			}),
+		),
+		Err(ldk_node::NodeError::ConnectionFailed) => ctrl_err(
+			409,
+			"peer_not_connected",
+			"koneksi ke peer gagal (peer tidak terhubung / tidak bisa di-dial)",
+		),
+		Err(ldk_node::NodeError::InsufficientFunds) => ctrl_err(
+			402,
+			"insufficient_funds",
+			"saldo on-chain LSP tidak cukup untuk channel sebesar ini",
+		),
+		Err(e) => {
+			ctrl_err(500, "open_failed", &format!("gagal membuka channel: {:?}", e))
+		},
+	}
+}
+
+fn ctrl_list_channels(node: &std::sync::Arc<ldk_node::Node>) -> (u16, String) {
+	let channels: Vec<serde_json::Value> = node
+		.list_channels()
+		.into_iter()
+		.map(|ch| {
+			serde_json::json!({
+				"user_channel_id": ch.user_channel_id.0.to_string(),
+				"channel_id": ctrl_hex(&ch.channel_id.0),
+				"counterparty_node_id": ch.counterparty_node_id.to_string(),
+				"channel_value_sats": ch.channel_value_sats,
+				"confirmations": ch.confirmations,
+				"confirmations_required": ch.confirmations_required,
+				"is_channel_ready": ch.is_channel_ready,
+				"is_usable": ch.is_usable,
+				"is_outbound": ch.is_outbound,
+				"outbound_capacity_msat": ch.outbound_capacity_msat,
+				"inbound_capacity_msat": ch.inbound_capacity_msat,
+			})
+		})
+		.collect();
+	ctrl_json(200, serde_json::json!({"channels": channels}))
+}
+
+fn ctrl_close_channel(node: &std::sync::Arc<ldk_node::Node>, body: &[u8]) -> (u16, String) {
+	let v = match ctrl_parse_body(body) {
+		Ok(v) => v,
+		Err(e) => return e,
+	};
+	let user_channel_id = match v
+		.get("user_channel_id")
+		.and_then(|x| x.as_str())
+		.and_then(|s| s.parse::<u128>().ok())
+	{
+		Some(id) => ldk_node::UserChannelId(id),
+		None => {
+			return ctrl_err(
+				400,
+				"bad_channel",
+				"user_channel_id wajib diisi (desimal, dari /open-channel atau /channels)",
+			);
+		},
+	};
+	let force = v.get("force").and_then(|x| x.as_bool()).unwrap_or(false);
+	// Counterparty: bila tidak diisi, dicari dari daftar channel.
+	let counterparty = match v.get("counterparty_node_id").and_then(|x| x.as_str()) {
+		Some(s) => match ldk_node::bitcoin::secp256k1::PublicKey::from_str(s) {
+			Ok(pk) => Some(pk),
+			Err(_) => {
+				return ctrl_err(
+					400,
+					"bad_peer_id",
+					"counterparty_node_id harus hex 66 karakter",
+				);
+			},
+		},
+		None => node
+			.list_channels()
+			.into_iter()
+			.find(|ch| ch.user_channel_id.0 == user_channel_id.0)
+			.map(|ch| ch.counterparty_node_id),
+	};
+	let counterparty = match counterparty {
+		Some(pk) => pk,
+		None => return ctrl_err(404, "not_found", "channel tidak ditemukan"),
+	};
+	let res = if force {
+		node.force_close_channel(
+			&user_channel_id,
+			counterparty,
+			Some("ditutup mesin sewa (masa habis)".to_string()),
+		)
+	} else {
+		node.close_channel(&user_channel_id, counterparty)
+	};
+	match res {
+		Ok(()) => ctrl_json(200, serde_json::json!({"ok": true, "force": force})),
+		Err(e) => {
+			ctrl_err(500, "close_failed", &format!("gagal menutup channel: {:?}", e))
+		},
+	}
+}
+
+fn ctrl_balances(node: &std::sync::Arc<ldk_node::Node>) -> (u16, String) {
+	let b = node.list_balances();
+	ctrl_json(
+		200,
+		serde_json::json!({
+			"total_onchain_balance_sats": b.total_onchain_balance_sats,
+			"spendable_onchain_balance_sats": b.spendable_onchain_balance_sats,
+			"total_anchor_channels_reserve_sats": b.total_anchor_channels_reserve_sats,
+		}),
+	)
+}
+
+fn ctrl_serve(
+	node: std::sync::Arc<ldk_node::Node>, addr: std::net::SocketAddr, token: String,
+) {
+	let listener = match std::net::TcpListener::bind(addr) {
+		Ok(l) => l,
+		Err(e) => {
+			println!("[lsp] API kendali GAGAL bind {}: {:?}", addr, e);
+			return;
+		},
+	};
+	println!("[lsp] API kendali mendengarkan di {}", addr);
+	for stream in listener.incoming() {
+		match stream {
+			Ok(s) => {
+				let n = std::sync::Arc::clone(&node);
+				let t = token.clone();
+				std::thread::spawn(move || ctrl_handle_conn(s, n, t));
+			},
+			Err(e) => println!("[lsp] API kendali accept gagal: {:?}", e),
+		}
+	}
+}
+
+fn ctrl_handle_conn(
+	mut stream: std::net::TcpStream, node: std::sync::Arc<ldk_node::Node>, token: String,
+) {
+	use std::io::Write;
+	let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+	let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+	let (status, body) = ctrl_handle_conn_inner(&mut stream, &node, &token)
+		.unwrap_or_else(|| ctrl_err(400, "bad_request", "request HTTP tidak valid"));
+	let reason = match status {
+		200 => "OK",
+		400 => "Bad Request",
+		401 => "Unauthorized",
+		402 => "Payment Required",
+		404 => "Not Found",
+		409 => "Conflict",
+		_ => "Internal Server Error",
+	};
+	let resp = format!(
+		"HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+		status, reason, body.len(), body
+	);
+	let _ = stream.write_all(resp.as_bytes());
+}
+
+fn ctrl_handle_conn_inner(
+	stream: &mut std::net::TcpStream, node: &std::sync::Arc<ldk_node::Node>, token: &str,
+) -> Option<(u16, String)> {
+	use std::io::Read;
+	// Baca header (dibatasi 16 KiB) sampai baris kosong.
+	let mut raw: Vec<u8> = Vec::new();
+	let mut buf = [0u8; 1024];
+	loop {
+		let n = stream.read(&mut buf).ok()?;
+		if n == 0 {
+			return None;
+		}
+		raw.extend_from_slice(&buf[..n]);
+		if raw.len() > 16 * 1024 {
+			return Some(ctrl_err(400, "too_large", "header terlalu besar"));
+		}
+		if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+			break;
+		}
+	}
+	let header_end = raw.windows(4).position(|w| w == b"\r\n\r\n")? + 4;
+	let header_text = std::str::from_utf8(&raw[..header_end]).ok()?;
+	let mut lines = header_text.lines();
+	let request_line = lines.next()?;
+	let mut parts = request_line.split_whitespace();
+	let method = parts.next()?;
+	let path = parts.next()?;
+	let mut content_length: usize = 0;
+	let mut req_token: Option<String> = None;
+	for line in lines {
+		if line.is_empty() {
+			break;
+		}
+		if let Some((k, v)) = line.split_once(':') {
+			let k = k.trim().to_ascii_lowercase();
+			let v = v.trim();
+			if k == "content-length" {
+				content_length = v.parse().unwrap_or(0);
+			} else if k == "x-lsp-ctrl-token" {
+				req_token = Some(v.to_string());
+			}
+		}
+	}
+	if content_length > 1024 * 1024 {
+		return Some(ctrl_err(400, "too_large", "body terlalu besar"));
+	}
+	let mut body = raw[header_end..].to_vec();
+	while body.len() < content_length {
+		let n = stream.read(&mut buf).ok()?;
+		if n == 0 {
+			break;
+		}
+		body.extend_from_slice(&buf[..n]);
+	}
+	body.truncate(content_length);
+	// Auth dulu, sebelum routing apa pun.
+	match req_token {
+		Some(t) if t == token => {},
+		_ => {
+			return Some(ctrl_err(
+				401,
+				"unauthorized",
+				"header X-LSP-CTRL-TOKEN tidak ada / salah",
+			));
+		},
+	}
+	Some(ctrl_route(node, method, path, &body))
+}
+
+#[cfg(test)]
+mod ctrl_tests {
+	use super::*;
+
+	#[test]
+	fn hex32_roundtrip_dan_tolak_input_buruk() {
+		let bytes = [0xabu8; 32];
+		let hex = ctrl_hex(&bytes);
+		assert_eq!(hex.len(), 64);
+		assert_eq!(ctrl_parse_hex32(&hex), Some(bytes));
+		assert_eq!(ctrl_parse_hex32(&hex.to_uppercase()), Some(bytes));
+		assert!(ctrl_parse_hex32("ab").is_none());
+		assert!(ctrl_parse_hex32(&"zz".repeat(32)).is_none());
+		assert!(ctrl_parse_hex32("").is_none());
+	}
+
+	#[test]
+	fn listen_addr_hanya_loopback() {
+		assert!(ctrl_listen_addr("127.0.0.1:19738").is_some());
+		assert!(ctrl_listen_addr("[::1]:19738").is_some());
+		assert!(ctrl_listen_addr("0.0.0.0:19738").is_none());
+		assert!(ctrl_listen_addr("163.245.193.102:19738").is_none());
+		assert!(ctrl_listen_addr("localhost:19738").is_none());
+		assert!(ctrl_listen_addr("bukan-alamat").is_none());
+	}
+
+	#[test]
+	fn error_json_punya_kode() {
+		let (status, body) = ctrl_err(409, "peer_not_connected", "uji");
+		assert_eq!(status, 409);
+		let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+		assert_eq!(v["error"], "peer_not_connected");
+		assert_eq!(v["ok"], false);
+	}
 }
