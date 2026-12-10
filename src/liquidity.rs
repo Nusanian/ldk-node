@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::ops::Deref;
+use std::str::FromStr;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -17,9 +18,13 @@ use bitcoin::secp256k1::{PublicKey, Secp256k1};
 use bitcoin::Transaction;
 use chrono::Utc;
 use lightning::events::HTLCHandlingFailureType;
-use lightning::ln::channelmanager::{InterceptId, MIN_FINAL_CLTV_EXPIRY_DELTA};
+use lightning::ln::channelmanager::{
+	InterceptId, MIN_CLTV_EXPIRY_DELTA, MIN_FINAL_CLTV_EXPIRY_DELTA,
+};
 use lightning::ln::msgs::SocketAddress;
 use lightning::ln::types::ChannelId;
+use lightning::util::errors::APIError;
+use lightning::util::persist::KVStoreSync;
 use lightning::routing::router::{RouteHint, RouteHintHop};
 use lightning_invoice::{Bolt11Invoice, Bolt11InvoiceDescription, InvoiceBuilder, RoutingFees};
 use lightning_liquidity::events::LiquidityEvent;
@@ -37,6 +42,7 @@ use lightning_liquidity::lsps2::utils::compute_opening_fee;
 use lightning_liquidity::{LiquidityClientConfig, LiquidityServiceConfig};
 use lightning_types::payment::PaymentHash;
 use rand::Rng;
+use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
 use crate::builder::BuildError;
@@ -53,6 +59,40 @@ const LIQUIDITY_REQUEST_TIMEOUT_SECS: u64 = 5;
 
 const LSPS2_GETINFO_REQUEST_EXPIRY: Duration = Duration::from_secs(60 * 60 * 24);
 const LSPS2_CHANNEL_CLTV_EXPIRY_DELTA: u32 = 72;
+
+/// Penahan HTLC (Fase 1): HTLC ke peer yang sudah punya channel tapi sedang
+/// offline ditahan di `ChannelManager::pending_intercepted_htlcs` sampai peer
+/// kembali online (diteruskan) atau anggaran CLTV-nya habis (digagalkan
+/// eksplisit oleh sweeper — uji regtest 10 Des 2026 membuktikan TIDAK ada
+/// fail-back otomatis untuk HTLC intercept di rust-lightning 0.2.0).
+///
+/// Hold-SCID diterbitkan per peer via `register_hold_scid` / `ensure_hold_scid`;
+/// invoice hold WAJIB membawa SCID itu di route hint-nya (lihat
+/// `Bolt11Payment::receive_via_hold_scid`).
+
+/// Delta CLTV minimum invoice hold: rust-lightning menolak HTLC bila
+/// `incoming − outgoing < MIN_CLTV_EXPIRY_DELTA` (48). Diambil dari konstanta
+/// `lightning` itu sendiri, bukan angka karangan — JANGAN samakan dengan
+/// `MIN_FINAL_CLTV_EXPIRY_DELTA` (42, bawaan invoice) atau delta JIT
+/// produksi (44, jangan diubah sebelum verifikasi versi binary).
+pub(crate) const HOLD_MIN_CLTV_DELTA: u16 = MIN_CLTV_EXPIRY_DELTA;
+
+/// Delta CLTV target invoice hold (keputusan NUX 10 Des 2026): ~14 jam pada
+/// blok ~6 menit. Dipakai sebagai bawaan saat mendaftarkan hold-SCID dan
+/// sebagai anggaran penahan sweeper.
+pub(crate) const HOLD_CLTV_DELTA_TARGET: u16 = 144;
+
+/// Margin fail sweeper (blok): HTLC tertahan digagalkan saat
+/// `tinggi_saat_ini >= tinggi_kedaluwarsa_perkiraan - margin`, supaya fail
+/// off-chain sempat sampai ke pengirim sebelum CLTV benar-benar habis.
+pub(crate) const HOLD_FAIL_MARGIN_BLOCKS: u32 = 12;
+
+/// Namespace KV store untuk state penahan (registry hold-SCID + tabel HTLC
+/// tertahan). Dipersistensi sebagai satu dokumen JSON agar snapshot-nya
+/// atomik; dibaca ulang saat `build()`.
+const HOLD_PERSIST_PRIMARY_NAMESPACE: &str = "hold";
+const HOLD_PERSIST_SECONDARY_NAMESPACE: &str = "";
+const HOLD_PERSIST_KEY: &str = "state";
 
 struct LSPS1Client {
 	lsp_node_id: PublicKey,
@@ -277,7 +317,7 @@ where
 			.map_err(|_| BuildError::ReadFailed)?,
 		);
 
-		Ok(LiquiditySource {
+		let liquidity_source = LiquiditySource {
 			lsps1_client: self.lsps1_client,
 			lsps2_client: self.lsps2_client,
 			lsps2_service: self.lsps2_service,
@@ -288,8 +328,127 @@ where
 			liquidity_manager,
 			config: self.config,
 			logger: self.logger,
-		})
+			// Fase 1 — penahan HTLC: mulai dengan registry / tabel kosong,
+			// lalu muat ulang state yang dipersistensi (bila ada).
+			hold_scids: RwLock::new(HashMap::new()),
+			held_htlcs: Mutex::new(HashMap::new()),
+			kv_store: Arc::clone(&self.kv_store),
+		};
+		liquidity_source.restore_hold_state();
+		Ok(liquidity_source)
 	}
+}
+
+/// Satu entri registry hold-SCID: SCID intercept -> peer pemilik + delta
+/// CLTV yang dipakai invoice hold peer itu (untuk perkiraan kedaluwarsa
+/// HTLC tertahan — CLTV persis HTLC tidak diekspos `ChannelManager` ke sini).
+#[derive(Debug, Clone)]
+struct HoldScidEntry {
+	counterparty_node_id: PublicKey,
+	cltv_delta: u16,
+}
+
+/// Satu HTLC yang sedang ditahan untuk peer offline.
+///
+/// HTLC-nya sendiri hidup di `ChannelManager::pending_intercepted_htlcs`
+/// (dipersistensi LDK); catatan ini hanya melacak *mengapa* ia ditahan dan
+/// kapan ia harus dilepas / digagalkan.
+#[derive(Debug, Clone)]
+pub(crate) struct HeldHtlc {
+	pub intercept_id: InterceptId,
+	pub counterparty_node_id: PublicKey,
+	pub channel_id: Option<ChannelId>,
+	pub payment_hash: PaymentHash,
+	pub amount_msat: u64,
+	pub held_at_unix_secs: u64,
+	/// Tinggi rantai saat HTLC ditahan (dari `ChannelManager::current_best_block`).
+	pub held_at_height: u32,
+	/// Delta CLTV invoice hold yang dipakai (dari registry hold-SCID).
+	pub cltv_delta: u16,
+}
+
+impl HeldHtlc {
+	/// Perkiraan tinggi kedaluwarsa HTLC: tinggi saat ditahan + delta invoice.
+	/// (Perkiraan — HTLC ditahan di blok yang sama dengan pembayarannya, jadi
+	/// selisihnya paling banter 1 blok.)
+	pub(crate) fn expiry_height_estimate(&self) -> u32 {
+		self.held_at_height.saturating_add(self.cltv_delta as u32)
+	}
+}
+
+/// Tampilan publik satu HTLC tertahan (untuk `Node::list_held_htlcs` dan
+/// endpoint `GET /held-htlcs` — pemicu FCM Fase 2 membaca ini).
+#[derive(Debug, Clone)]
+pub struct HeldHtlcInfo {
+	/// Intercept ID HTLC tertahan (seperti ditetapkan `ChannelManager`).
+	pub intercept_id: [u8; 32],
+	/// Peer yang harus menerima HTLC ini begitu ia kembali online.
+	pub counterparty_node_id: PublicKey,
+	/// Channel yang akan dipakai untuk meneruskan, bila diketahui.
+	pub channel_id: Option<ChannelId>,
+	/// Payment hash HTLC.
+	pub payment_hash: PaymentHash,
+	/// Jumlah yang akan diteruskan, dalam millisatoshi.
+	pub amount_msat: u64,
+	/// Unix timestamp (detik) saat HTLC ditahan.
+	pub held_at_unix_secs: u64,
+	/// Tinggi rantai saat HTLC ditahan.
+	pub held_at_height: u32,
+	/// Delta CLTV invoice hold yang dipakai.
+	pub cltv_delta: u16,
+	/// Perkiraan tinggi kedaluwarsa (lihat `HeldHtlc::expiry_height_estimate`).
+	pub expiry_height_estimate: u32,
+	/// Umur penahan dalam blok (tinggi saat ini − tinggi saat ditahan).
+	pub age_blocks: u32,
+}
+
+/// Snapshot state penahan untuk KV store (string heks agar tidak bergantung
+/// pada impl Serialize tipe LDK).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct PersistedHoldState {
+	#[serde(default)]
+	hold_scids: Vec<PersistedHoldScid>,
+	#[serde(default)]
+	held_htlcs: Vec<PersistedHeldHtlc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedHoldScid {
+	scid: u64,
+	peer_hex: String,
+	cltv_delta: u16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedHeldHtlc {
+	intercept_id_hex: String,
+	peer_hex: String,
+	channel_id_hex: Option<String>,
+	payment_hash_hex: String,
+	amount_msat: u64,
+	held_at_unix_secs: u64,
+	held_at_height: u32,
+	cltv_delta: u16,
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+	bytes.iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+fn hex_decode_32(s: &str) -> Option<[u8; 32]> {
+	let bytes = (0..s.len())
+		.step_by(2)
+		.map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
+		.collect::<Option<Vec<u8>>>()?;
+	bytes.try_into().ok()
+}
+
+/// `true` bila error berarti intercept id sudah tidak ada di
+/// `ChannelManager::pending_intercepted_htlcs` — HTLC-nya sudah selesai di
+/// level channel (diteruskan / digagalkan pengirim / force-close). Dipakai
+/// untuk membersihkan catatan held yang basi.
+fn is_intercept_not_found(err: &APIError) -> bool {
+	matches!(err, APIError::APIMisuseError { err } if err.contains("not found"))
 }
 
 pub(crate) struct LiquiditySource<L: Deref>
@@ -306,6 +465,12 @@ where
 	liquidity_manager: Arc<LiquidityManager>,
 	config: Arc<Config>,
 	logger: L,
+	// Fase 1 — penahan HTLC: registry hold-SCID (intercept SCID -> peer) dan
+	// tabel HTLC yang sedang ditahan untuk peer offline. Keduanya
+	// dipersistensi di KV store (namespace `hold`) — lihat `persist_hold_state`.
+	hold_scids: RwLock<HashMap<u64, HoldScidEntry>>,
+	held_htlcs: Mutex<HashMap<InterceptId, HeldHtlc>>,
+	kv_store: Arc<DynStore>,
 }
 
 impl<L: Deref> LiquiditySource<L>
@@ -1372,10 +1537,615 @@ where
 		}
 	}
 
+	// =====================================================================
+	// Fase 1 — penahan HTLC.
+	//
+	// Registry hold-SCID + tabel HTLC tertahan hidup di sini (bukan hanya di
+	// memori: keduanya dipersistensi ke KV store pada tiap perubahan, dan
+	// dimuat ulang saat `build()` — registry yang hilang saat restart adalah
+	// celah yang terbukti hidup di uji regtest 10 Des 2026).
+	// =====================================================================
+
+	fn hold_state_snapshot(&self) -> PersistedHoldState {
+		let hold_scids = self
+			.hold_scids
+			.read()
+			.unwrap()
+			.iter()
+			.map(|(scid, e)| PersistedHoldScid {
+				scid: *scid,
+				peer_hex: e.counterparty_node_id.to_string(),
+				cltv_delta: e.cltv_delta,
+			})
+			.collect();
+		let held_htlcs = self
+			.held_htlcs
+			.lock()
+			.unwrap()
+			.values()
+			.map(|h| PersistedHeldHtlc {
+				intercept_id_hex: hex_encode(&h.intercept_id.0),
+				peer_hex: h.counterparty_node_id.to_string(),
+				channel_id_hex: h.channel_id.map(|c| hex_encode(&c.0)),
+				payment_hash_hex: hex_encode(&h.payment_hash.0),
+				amount_msat: h.amount_msat,
+				held_at_unix_secs: h.held_at_unix_secs,
+				held_at_height: h.held_at_height,
+				cltv_delta: h.cltv_delta,
+			})
+			.collect();
+		PersistedHoldState { hold_scids, held_htlcs }
+	}
+
+	/// Tulis snapshot state penahan ke KV store. Best-effort: kegagalan
+	/// persistensi tidak menggagalkan operasi penahan itu sendiri (HTLC tetap
+	/// tertahan di `ChannelManager`), tapi dicatat keras supaya operator tahu
+	/// restart berikutnya akan kehilangan registry.
+	fn persist_hold_state(&self) {
+		let state = self.hold_state_snapshot();
+		let bytes = match serde_json::to_vec(&state) {
+			Ok(b) => b,
+			Err(e) => {
+				log_error!(self.logger, "[hold] GAGAL serialisasi state penahan: {:?}", e);
+				return;
+			},
+		};
+		if let Err(e) = KVStoreSync::write(
+			&*self.kv_store,
+			HOLD_PERSIST_PRIMARY_NAMESPACE,
+			HOLD_PERSIST_SECONDARY_NAMESPACE,
+			HOLD_PERSIST_KEY,
+			bytes,
+		) {
+			log_error!(
+				self.logger,
+				"[hold] GAGAL mempersistensi state penahan: {:?} (state tetap di memori; restart akan kehilangan registry)",
+				e
+			);
+		}
+	}
+
+	/// Muat state penahan dari KV store (dipanggil sekali saat `build()`).
+	/// State tidak ada / rusak -> mulai kosong (HTLC di `ChannelManager`
+	/// tetap selamat; pelepas normal tidak bisa jalan sampai ada hold baru,
+	/// tapi pelepas eksplisit per-ID tetap bisa).
+	fn restore_hold_state(&self) {
+		let bytes = match KVStoreSync::read(
+			&*self.kv_store,
+			HOLD_PERSIST_PRIMARY_NAMESPACE,
+			HOLD_PERSIST_SECONDARY_NAMESPACE,
+			HOLD_PERSIST_KEY,
+		) {
+			Ok(b) => b,
+			Err(e) if e.kind() == lightning::io::ErrorKind::NotFound => {
+				log_info!(self.logger, "[hold] tidak ada state penahan tersimpan; mulai kosong");
+				return;
+			},
+			Err(e) => {
+				log_error!(
+					self.logger,
+					"[hold] GAGAL membaca state penahan: {:?}; mulai kosong",
+					e
+				);
+				return;
+			},
+		};
+		let state: PersistedHoldState = match serde_json::from_slice(&bytes) {
+			Ok(s) => s,
+			Err(e) => {
+				log_error!(
+					self.logger,
+					"[hold] state penahan tersimpan RUSAK (JSON tidak bisa dibaca: {:?}); mulai kosong",
+					e
+				);
+				return;
+			},
+		};
+		let mut scids = self.hold_scids.write().unwrap();
+		let mut held = self.held_htlcs.lock().unwrap();
+		for e in state.hold_scids {
+			match PublicKey::from_str(&e.peer_hex) {
+				Ok(peer) => {
+					scids.insert(
+						e.scid,
+						HoldScidEntry { counterparty_node_id: peer, cltv_delta: e.cltv_delta },
+					);
+				},
+				Err(_) => {
+					log_error!(
+						self.logger,
+						"[hold] entri hold-SCID tersimpan rusak (peer_hex tidak valid): {}",
+						e.peer_hex
+					);
+				},
+			}
+		}
+		for h in state.held_htlcs {
+			let (Some(intercept_id), Some(peer), Some(payment_hash)) = (
+				hex_decode_32(&h.intercept_id_hex).map(InterceptId),
+				PublicKey::from_str(&h.peer_hex).ok(),
+				hex_decode_32(&h.payment_hash_hex).map(PaymentHash),
+			) else {
+				log_error!(
+					self.logger,
+					"[hold] entri HTLC tertahan tersimpan rusak (id tidak valid); dilewati"
+				);
+				continue;
+			};
+			let channel_id = match h.channel_id_hex {
+				Some(hex) => match hex_decode_32(&hex) {
+					Some(id) => Some(ChannelId(id)),
+					None => {
+						log_error!(
+							self.logger,
+							"[hold] entri HTLC tertahan tersimpan rusak (channel_id tidak valid); dilewati"
+						);
+						continue;
+					},
+				},
+				None => None,
+			};
+			held.insert(
+				intercept_id,
+				HeldHtlc {
+					intercept_id,
+					counterparty_node_id: peer,
+					channel_id,
+					payment_hash,
+					amount_msat: h.amount_msat,
+					held_at_unix_secs: h.held_at_unix_secs,
+					held_at_height: h.held_at_height,
+					cltv_delta: h.cltv_delta,
+				},
+			);
+		}
+		log_info!(
+			self.logger,
+			"[hold] state penahan dipulihkan: {} hold-SCID, {} HTLC tertahan",
+			scids.len(),
+			held.len()
+		);
+	}
+
+	// Issue a fresh intercept SCID for `counterparty_node_id` and register
+	// it as a hold-SCID with the given invoice CLTV delta. Invoices carrying
+	// this SCID in their route hint will be intercepted by this node instead
+	// of forwarded.
+	pub(crate) fn register_hold_scid(
+		&self, counterparty_node_id: PublicKey, cltv_delta: u16,
+	) -> u64 {
+		let scid = self.channel_manager.get_intercept_scid();
+		self.hold_scids.write().unwrap().insert(
+			scid,
+			HoldScidEntry { counterparty_node_id, cltv_delta },
+		);
+		self.persist_hold_state();
+		log_info!(
+			self.logger,
+			"[hold] hold-SCID {} registered for peer {} (cltv_delta={})",
+			scid,
+			counterparty_node_id,
+			cltv_delta
+		);
+		scid
+	}
+
+	/// Idempotent: kembalikan hold-SCID peer bila sudah ada, atau daftarkan
+	/// yang baru (delta target) bila belum. Dipakai loop event saat channel
+	/// peer menjadi Ready, supaya tiap peer ber-channel selalu punya
+	/// hold-SCID — penerima mengambilnya lewat `GET /hold-scid/<node_id>`.
+	pub(crate) fn ensure_hold_scid(&self, counterparty_node_id: PublicKey) -> u64 {
+		if let Some((scid, _)) = self.get_hold_scid(&counterparty_node_id) {
+			return scid;
+		}
+		self.register_hold_scid(counterparty_node_id, HOLD_CLTV_DELTA_TARGET)
+	}
+
+	/// Hold-SCID peer beserta delta CLTV-nya, bila sudah terdaftar.
+	pub(crate) fn get_hold_scid(
+		&self, counterparty_node_id: &PublicKey,
+	) -> Option<(u64, u16)> {
+		self.hold_scids
+			.read()
+			.unwrap()
+			.iter()
+			.find(|(_, e)| &e.counterparty_node_id == counterparty_node_id)
+			.map(|(scid, e)| (*scid, e.cltv_delta))
+	}
+
+	/// Seluruh registry hold-SCID: (scid, peer, cltv_delta).
+	pub(crate) fn list_hold_scids(&self) -> Vec<(u64, PublicKey, u16)> {
+		self.hold_scids
+			.read()
+			.unwrap()
+			.iter()
+			.map(|(scid, e)| (*scid, e.counterparty_node_id, e.cltv_delta))
+			.collect()
+	}
+
+	// Is the peer currently connected (handshake complete)?
+	pub(crate) fn peer_is_connected(&self, counterparty_node_id: &PublicKey) -> bool {
+		match self.peer_manager.read().unwrap().as_ref() {
+			Some(peer_manager) => {
+				peer_manager.peer_by_node_id(counterparty_node_id).is_some()
+			},
+			// No peer manager yet: treat as offline (hold is the safe direction;
+			// the release loop retries once the peer is back).
+			None => false,
+		}
+	}
+
+	/// Snapshot of all HTLCs currently held for offline peers.
+	/// This is the observability surface the FCM trigger will be built on
+	/// (production should also add a push event; polling this list from the
+	/// server loop is enough for now).
+	pub(crate) fn list_held_htlcs(&self) -> Vec<HeldHtlcInfo> {
+		let height = self.channel_manager.current_best_block().height;
+		self.held_htlcs
+			.lock()
+			.unwrap()
+			.values()
+			.map(|h| HeldHtlcInfo {
+				intercept_id: h.intercept_id.0,
+				counterparty_node_id: h.counterparty_node_id,
+				channel_id: h.channel_id,
+				payment_hash: h.payment_hash,
+				amount_msat: h.amount_msat,
+				held_at_unix_secs: h.held_at_unix_secs,
+				held_at_height: h.held_at_height,
+				cltv_delta: h.cltv_delta,
+				expiry_height_estimate: h.expiry_height_estimate(),
+				age_blocks: height.saturating_sub(h.held_at_height),
+			})
+			.collect()
+	}
+
+	/// Forward every HTLC held for `counterparty_node_id` through its
+	/// (usable) channel. Returns `(released_payment_hashes, error_strings)`.
+	/// A forward that fails with ChannelUnavailable keeps the HTLC held (LDK
+	/// only removes it from `pending_intercepted_htlcs` on success), so the
+	/// release loop can retry. A forward that fails with "not found" means
+	/// the HTLC already resolved at channel level — its stale record is
+	/// dropped instead (see `is_intercept_not_found`).
+	pub(crate) fn release_held_htlcs_for_peer(
+		&self, counterparty_node_id: &PublicKey,
+	) -> (Vec<PaymentHash>, Vec<String>) {
+		let mut released = Vec::new();
+		let mut errors = Vec::new();
+		let mut changed = false;
+		// Resolve the (currently usable) channel fresh at release time.
+		let channel_id = self
+			.channel_manager
+			.list_channels_with_counterparty(counterparty_node_id)
+			.into_iter()
+			.find(|c| c.is_usable)
+			.map(|c| c.channel_id);
+		let Some(channel_id) = channel_id else {
+			errors.push(format!(
+				"no usable channel to peer {} (held HTLCs stay held)",
+				counterparty_node_id
+			));
+			return (released, errors);
+		};
+		let held: Vec<HeldHtlc> = self
+			.held_htlcs
+			.lock()
+			.unwrap()
+			.values()
+			.filter(|h| &h.counterparty_node_id == counterparty_node_id)
+			.cloned()
+			.collect();
+		for h in held {
+			match self.channel_manager.forward_intercepted_htlc(
+				h.intercept_id,
+				&channel_id,
+				h.counterparty_node_id,
+				h.amount_msat,
+			) {
+				Ok(()) => {
+					self.held_htlcs.lock().unwrap().remove(&h.intercept_id);
+					changed = true;
+					released.push(h.payment_hash);
+					log_info!(
+						self.logger,
+						"[hold] HTLC RELEASED intercept_id={:?} peer={} amount_msat={}",
+						h.intercept_id.0,
+						h.counterparty_node_id,
+						h.amount_msat
+					);
+				},
+				Err(e) => {
+					if is_intercept_not_found(&e) {
+						self.held_htlcs.lock().unwrap().remove(&h.intercept_id);
+						changed = true;
+						log_info!(
+							self.logger,
+							"[hold] HTLC {:?} sudah tidak tertahan di channel (not found); catatan dibersihkan",
+							h.intercept_id.0
+						);
+					} else {
+						let msg = format!(
+							"forward_intercepted_htlc failed for {:?}: {:?} (stays held)",
+							h.intercept_id.0, e
+						);
+						log_info!(self.logger, "[hold] {}", msg);
+						errors.push(msg);
+					}
+				},
+			}
+		}
+		if changed {
+			self.persist_hold_state();
+		}
+		(released, errors)
+	}
+
+	/// Forward satu HTLC tertahan berdasarkan intercept_id + peer + amount
+	/// yang dicatat operator (dipakai endpoint `/release-one`, juga berguna
+	/// pasca-restart bila catatan held sempat hilang: HTLC-nya sendiri selamat
+	/// di `ChannelManager`).
+	/// Mengembalikan payment hash HTLC bila catatannya masih ada.
+	pub(crate) fn release_held_htlc_by_id(
+		&self, intercept_id: InterceptId, counterparty_node_id: &PublicKey, amount_msat: u64,
+	) -> Result<Option<PaymentHash>, String> {
+		let channel_id = self
+			.channel_manager
+			.list_channels_with_counterparty(counterparty_node_id)
+			.into_iter()
+			.find(|c| c.is_usable)
+			.map(|c| c.channel_id);
+		let Some(channel_id) = channel_id else {
+			return Err(format!(
+				"no usable channel to peer {} (HTLC stays held)",
+				counterparty_node_id
+			));
+		};
+		match self.channel_manager.forward_intercepted_htlc(
+			intercept_id,
+			&channel_id,
+			*counterparty_node_id,
+			amount_msat,
+		) {
+			Ok(()) => {
+				// Hapus juga dari tabel held bila masih ada.
+				let payment_hash = self
+					.held_htlcs
+					.lock()
+					.unwrap()
+					.remove(&intercept_id)
+					.map(|h| h.payment_hash);
+				self.persist_hold_state();
+				log_info!(
+					self.logger,
+					"[hold] HTLC RELEASED-BY-ID intercept_id={:?} peer={} amount_msat={}",
+					intercept_id.0,
+					counterparty_node_id,
+					amount_msat
+				);
+				Ok(payment_hash)
+			},
+			Err(e) => {
+				if is_intercept_not_found(&e) {
+					self.held_htlcs.lock().unwrap().remove(&intercept_id);
+					self.persist_hold_state();
+					Err("intercept id not found — HTLC sudah selesai di level channel (catatan dibersihkan)".to_string())
+				} else {
+					Err(format!("forward_intercepted_htlc failed: {:?}", e))
+				}
+			},
+		}
+	}
+
+	/// Gagalkan (fail-back eksplisit) HTLC tertahan yang anggaran CLTV-nya
+	/// habis: `current_height >= expiry_estimate - HOLD_FAIL_MARGIN_BLOCKS`.
+	///
+	/// Ini SATU-SATUNYA jalan fail-back yang terbukti ada — uji regtest
+	/// 10 Des 2026 membuktikan HTLC intercept tidak di-fail-back otomatis
+	/// oleh LDK (ditahan 111 blok melewati CLTV akhir tanpa fail-back).
+	///
+	/// Mengembalikan `(failed_payment_hashes, dropped_stale_payment_hashes,
+	/// errors)`. Entri yang `fail`-nya menjawab "not found" sudah selesai di
+	/// level channel (mis. pengirim menggagalkannya sendiri) — catatannya
+	/// dibuang, bukan dihitung gagal.
+	pub(crate) fn fail_overdue_held_htlcs(
+		&self, current_height: u32,
+	) -> (Vec<PaymentHash>, Vec<PaymentHash>, Vec<String>) {
+		let mut failed = Vec::new();
+		let mut dropped = Vec::new();
+		let mut errors = Vec::new();
+		let mut changed = false;
+		let held: Vec<HeldHtlc> =
+			self.held_htlcs.lock().unwrap().values().cloned().collect();
+		for h in held {
+			let fail_at =
+				h.expiry_height_estimate().saturating_sub(HOLD_FAIL_MARGIN_BLOCKS);
+			if current_height < fail_at {
+				continue;
+			}
+			match self.channel_manager.fail_intercepted_htlc(h.intercept_id) {
+				Ok(()) => {
+					self.held_htlcs.lock().unwrap().remove(&h.intercept_id);
+					changed = true;
+					failed.push(h.payment_hash);
+					log_info!(
+						self.logger,
+						"[hold] HTLC FAILED (anggaran CLTV habis) intercept_id={:?} peer={} amount_msat={} height={} expiry_estimate={}",
+						h.intercept_id.0,
+						h.counterparty_node_id,
+						h.amount_msat,
+						current_height,
+						h.expiry_height_estimate()
+					);
+				},
+				Err(e) => {
+					if is_intercept_not_found(&e) {
+						self.held_htlcs.lock().unwrap().remove(&h.intercept_id);
+						changed = true;
+						dropped.push(h.payment_hash);
+						log_info!(
+							self.logger,
+							"[hold] HTLC {:?} sudah tidak tertahan di channel (not found); catatan dibersihkan",
+							h.intercept_id.0
+						);
+					} else {
+						let msg = format!(
+							"fail_intercepted_htlc failed for {:?}: {:?} (stays held)",
+							h.intercept_id.0, e
+						);
+						log_info!(self.logger, "[hold] {}", msg);
+						errors.push(msg);
+					}
+				},
+			}
+		}
+		if changed {
+			self.persist_hold_state();
+		}
+		(failed, dropped, errors)
+	}
+
+	/// Buang semua catatan HTLC tertahan untuk `counterparty_node_id`
+	/// (dipakai saat channel ke peer itu tertutup — HTLC tidak lagi bisa
+	/// diteruskan; penyelesaiannya diserahkan ke pengirim / on-chain).
+	/// Mengembalikan payment hash catatan yang dibuang.
+	pub(crate) fn drop_held_htlcs_for_peer(
+		&self, counterparty_node_id: &PublicKey,
+	) -> Vec<PaymentHash> {
+		let mut dropped = Vec::new();
+		{
+			let mut held = self.held_htlcs.lock().unwrap();
+			held.retain(|_, h| {
+				if &h.counterparty_node_id == counterparty_node_id {
+					dropped.push(h.payment_hash);
+					false
+				} else {
+					true
+				}
+			});
+		}
+		if !dropped.is_empty() {
+			self.persist_hold_state();
+			log_info!(
+				self.logger,
+				"[hold] {} catatan HTLC tertahan dibuang untuk peer {} (channel tertutup)",
+				dropped.len(),
+				counterparty_node_id
+			);
+		}
+		dropped
+	}
+
+	/// Fase 1 — buang catatan HTLC tertahan berdasarkan intercept id
+	/// (dipakai `Node::fail_held_htlc`: HTLC sudah digagalkan di level
+	/// channel lewat endpoint fail-cepat, catatannya tidak boleh
+	/// tertinggal di `/held-htlcs` — tanpa ini catatan basi bertahan
+	/// sampai sweeper / reconnect berikutnya).
+	pub(crate) fn drop_held_htlcs_by_ids(&self, intercept_ids: &[InterceptId]) -> usize {
+		let mut dropped = 0;
+		{
+			let mut held = self.held_htlcs.lock().unwrap();
+			for id in intercept_ids {
+				if held.remove(id).is_some() {
+					dropped += 1;
+				}
+			}
+		}
+		if dropped > 0 {
+			self.persist_hold_state();
+			log_info!(
+				self.logger,
+				"[hold] {} catatan HTLC tertahan dibuang (digagalkan via fail-cepat)",
+				dropped
+			);
+		}
+		dropped
+	}
+
 	pub(crate) async fn handle_htlc_intercepted(
 		&self, intercept_scid: u64, intercept_id: InterceptId, expected_outbound_amount_msat: u64,
 		payment_hash: PaymentHash,
 	) {
+		// Fase 1 — penahan HTLC: hold-SCID diperiksa SEBELUM layanan LSPS2.
+		// Hit berarti HTLC ini ditujukan ke peer yang sudah punya channel;
+		// ia harus diteruskan segera bila peer online, atau ditahan (tidak
+		// dilakukan apa-apa — LDK menyimpannya di
+		// `pending_intercepted_htlcs` sampai diteruskan/digagalkan) bila
+		// peer offline.
+		if let Some(entry) =
+			self.hold_scids.read().unwrap().get(&intercept_scid).cloned()
+		{
+			let peer = entry.counterparty_node_id;
+			let usable_channel_id = self
+				.channel_manager
+				.list_channels_with_counterparty(&peer)
+				.into_iter()
+				.find(|c| c.is_usable)
+				.map(|c| c.channel_id);
+			if self.peer_is_connected(&peer) {
+				if let Some(channel_id) = usable_channel_id {
+					match self.channel_manager.forward_intercepted_htlc(
+						intercept_id,
+						&channel_id,
+						peer,
+						expected_outbound_amount_msat,
+					) {
+						Ok(()) => {
+							log_info!(
+								self.logger,
+								"[hold] HTLC FORWARDED immediately intercept_id={:?} peer={} amount_msat={}",
+								intercept_id.0,
+								peer,
+								expected_outbound_amount_msat
+							);
+							return;
+						},
+						Err(e) => {
+							log_info!(
+								self.logger,
+								"[hold] immediate forward failed ({:?}); holding instead",
+								e
+							);
+						},
+					}
+				} else {
+					log_info!(
+						self.logger,
+						"[hold] peer {} connected but no usable channel; holding",
+						peer
+					);
+				}
+			}
+			let held_at_unix_secs = std::time::SystemTime::now()
+				.duration_since(std::time::UNIX_EPOCH)
+				.map(|d| d.as_secs())
+				.unwrap_or(0);
+			let held_at_height = self.channel_manager.current_best_block().height;
+			self.held_htlcs.lock().unwrap().insert(
+				intercept_id,
+				HeldHtlc {
+					intercept_id,
+					counterparty_node_id: peer,
+					channel_id: usable_channel_id,
+					payment_hash,
+					amount_msat: expected_outbound_amount_msat,
+					held_at_unix_secs,
+					held_at_height,
+					cltv_delta: entry.cltv_delta,
+				},
+			);
+			self.persist_hold_state();
+			log_info!(
+				self.logger,
+				"[hold] HTLC HELD intercept_id={:?} peer={} amount_msat={} payment_hash={} height={} cltv_delta={}",
+				intercept_id.0,
+				peer,
+				expected_outbound_amount_msat,
+				payment_hash,
+				held_at_height,
+				entry.cltv_delta
+			);
+			return;
+		}
 		if let Some(lsps2_service_handler) = self.liquidity_manager.lsps2_service_handler() {
 			if let Err(e) = lsps2_service_handler
 				.htlc_intercepted(

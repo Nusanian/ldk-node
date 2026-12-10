@@ -142,7 +142,11 @@ pub(crate) type ChannelManager = lightning::ln::channelmanager::ChannelManager<
 /// tak lagi tertahan, dan `fail_held_htlc` menghapus entri yang berhasil
 /// di-fail. Peta ini hanya hidup di memori: sesudah restart proses, peta
 /// kosong sampai ada HTLC baru yang dicegat (HTLC lama tetap tertahan di
-/// `ChannelManager` dan tetap di-fail-back otomatis oleh jaring CLTV).
+/// `ChannelManager`). PERINGATAN — tidak ada fail-back otomatis untuk HTLC
+/// intercept: uji regtest 10 Des 2026 membuktikan HTLC intercept ditahan 111
+/// blok melewati CLTV akhir tanpa fail-back; jalan fail-back-nya adalah
+/// `fail_intercepted_htlc` eksplisit (endpoint fail-cepat / sweeper penahan
+/// Fase 1).
 pub(crate) type HeldHtlcMap = Arc<Mutex<HashMap<PaymentHash, Vec<InterceptId>>>>;
 
 pub(crate) type Broadcaster = crate::tx_broadcaster::TransactionBroadcaster<Arc<Logger>>;

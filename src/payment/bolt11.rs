@@ -10,15 +10,20 @@
 //! [BOLT 11]: https://github.com/lightning/bolts/blob/master/11-payment-encoding.md
 
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use bitcoin::hashes::sha256::Hash as Sha256;
 use bitcoin::hashes::Hash;
+use bitcoin::secp256k1::{PublicKey, Secp256k1};
 use lightning::ln::channelmanager::{
 	Bolt11InvoiceParameters, Bolt11PaymentError, PaymentId, Retry, RetryableSendFailure,
 };
-use lightning::routing::router::{PaymentParameters, RouteParameters, RouteParametersConfig};
+use lightning::routing::router::{
+	PaymentParameters, RouteHint, RouteHintHop, RouteParameters, RouteParametersConfig,
+};
 use lightning_invoice::{
 	Bolt11Invoice as LdkBolt11Invoice, Bolt11InvoiceDescription as LdkBolt11InvoiceDescription,
+	InvoiceBuilder, RoutingFees,
 };
 use lightning_types::payment::{PaymentHash, PaymentPreimage};
 
@@ -35,7 +40,7 @@ use crate::payment::store::{
 };
 use crate::peer_store::{PeerInfo, PeerStore};
 use crate::runtime::Runtime;
-use crate::types::{ChannelManager, PaymentStore};
+use crate::types::{ChannelManager, KeysManager, PaymentStore};
 
 #[cfg(not(feature = "uniffi"))]
 type Bolt11Invoice = LdkBolt11Invoice;
@@ -61,6 +66,10 @@ pub struct Bolt11Payment {
 	payment_store: Arc<PaymentStore>,
 	peer_store: Arc<PeerStore<Arc<Logger>>>,
 	config: Arc<Config>,
+	// Fase 1 — penahan HTLC: dibutuhkan untuk menandatangani invoice yang
+	// dibangun dengan route hint kustom (jalur `receive` membangun lewat
+	// `ChannelManager`, yang menandatangani secara internal).
+	keys_manager: Arc<KeysManager>,
 	is_running: Arc<RwLock<bool>>,
 	logger: Arc<Logger>,
 }
@@ -71,7 +80,8 @@ impl Bolt11Payment {
 		connection_manager: Arc<ConnectionManager<Arc<Logger>>>,
 		liquidity_source: Option<Arc<LiquiditySource<Arc<Logger>>>>,
 		payment_store: Arc<PaymentStore>, peer_store: Arc<PeerStore<Arc<Logger>>>,
-		config: Arc<Config>, is_running: Arc<RwLock<bool>>, logger: Arc<Logger>,
+		config: Arc<Config>, keys_manager: Arc<KeysManager>, is_running: Arc<RwLock<bool>>,
+		logger: Arc<Logger>,
 	) -> Self {
 		Self {
 			runtime,
@@ -81,6 +91,7 @@ impl Bolt11Payment {
 			payment_store,
 			peer_store,
 			config,
+			keys_manager,
 			is_running,
 			logger,
 		}
@@ -408,6 +419,84 @@ impl Bolt11Payment {
 	) -> Result<Bolt11Invoice, Error> {
 		let description = maybe_try_convert_enum(description)?;
 		let invoice = self.receive_inner(Some(amount_msat), &description, expiry_secs, None)?;
+		Ok(maybe_wrap(invoice))
+	}
+
+	/// Fase 1 — penahan HTLC: seperti [`receive`], tapi invoice membawa
+	/// private route hint yang menunjuk ke hold-SCID yang diberikan lewat node
+	/// LSP yang diberikan, dan memakai `min_final_cltv_expiry_delta` yang
+	/// diberikan (bukan bawaan).
+	///
+	/// Router pengirim akan me-route hop terakhir lewat LSP memakai hold-SCID
+	/// itu, sehingga `ChannelManager` LSP mencegat HTLC alih-alih
+	/// meneruskannya. Cermin pembangun invoice JIT
+	/// (`LiquiditySource::lsps2_create_jit_invoice`).
+	///
+	/// `min_final_cltv_expiry_delta` wajib >= `HOLD_MIN_CLTV_DELTA` (48 —
+	/// rust-lightning menolak HTLC di bawah itu di pintu masuk LSP); target
+	/// produksi 144 blok (`HOLD_CLTV_DELTA_TARGET`). Nilai di bawah minimum
+	/// ditolak dengan `Error::InvoiceCreationFailed`.
+	///
+	/// The inbound payment will be automatically claimed upon arrival.
+	pub fn receive_via_hold_scid(
+		&self, amount_msat: u64, description: &Bolt11InvoiceDescription, expiry_secs: u32,
+		hold_scid: u64, hold_lsp_node_id: PublicKey, min_final_cltv_expiry_delta: u16,
+		fees: RoutingFees,
+	) -> Result<Bolt11Invoice, Error> {
+		if min_final_cltv_expiry_delta < crate::liquidity::HOLD_MIN_CLTV_DELTA {
+			log_error!(
+				self.logger,
+				"receive_via_hold_scid ditolak: min_final_cltv_expiry_delta {} < minimum {}",
+				min_final_cltv_expiry_delta,
+				crate::liquidity::HOLD_MIN_CLTV_DELTA
+			);
+			return Err(Error::InvoiceCreationFailed);
+		}
+		let description = maybe_try_convert_enum(description)?;
+		let (payment_hash, payment_secret) = self
+			.channel_manager
+			.create_inbound_payment(
+				Some(amount_msat),
+				expiry_secs,
+				Some(min_final_cltv_expiry_delta),
+			)
+			.map_err(|_| {
+				log_error!(self.logger, "Failed to register inbound payment for hold invoice");
+				Error::InvoiceCreationFailed
+			})?;
+		let route_hint = RouteHint(vec![RouteHintHop {
+			src_node_id: hold_lsp_node_id,
+			short_channel_id: hold_scid,
+			fees,
+			cltv_expiry_delta: min_final_cltv_expiry_delta,
+			htlc_minimum_msat: None,
+			htlc_maximum_msat: None,
+		}]);
+		let payment_hash = Sha256::from_slice(&payment_hash.0).map_err(|e| {
+			log_error!(self.logger, "Invalid payment hash: {:?}", e);
+			Error::InvoiceCreationFailed
+		})?;
+		let currency = self.config.network.into();
+		let mut invoice_builder = InvoiceBuilder::new(currency)
+			.invoice_description(description.clone())
+			.payment_hash(payment_hash)
+			.payment_secret(payment_secret)
+			.current_timestamp()
+			.min_final_cltv_expiry_delta(min_final_cltv_expiry_delta.into())
+			.expiry_time(Duration::from_secs(expiry_secs.into()))
+			.private_route(route_hint);
+		invoice_builder =
+			invoice_builder.amount_milli_satoshis(amount_msat).basic_mpp();
+		let invoice = invoice_builder
+			.build_signed(|hash| {
+				Secp256k1::new()
+					.sign_ecdsa_recoverable(hash, &self.keys_manager.get_node_secret_key())
+			})
+			.map_err(|e| {
+				log_error!(self.logger, "Failed to build and sign hold invoice: {}", e);
+				Error::InvoiceCreationFailed
+			})?;
+		log_info!(self.logger, "Hold invoice created: {}", invoice);
 		Ok(maybe_wrap(invoice))
 	}
 

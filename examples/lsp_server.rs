@@ -58,6 +58,60 @@ fn env(name: &str, default: &str) -> String {
 	std::env::var(name).unwrap_or_else(|_| default.to_string())
 }
 
+/// Fase 1 — pastikan tiap peer yang terkoneksi dan punya channel usable
+/// punya hold-SCID (idempotent; mengembalikan jumlah peer yang dipastikan).
+/// Dipanggil sekali saat start dan berkala di loop: `ChannelReady` TIDAK
+/// terpicu saat peer reconnect ke channel yang sudah ready (terbukti di lab
+/// regtest Fase 1 — `/hold-scids` tetap kosong sesudah R reconnect), jadi
+/// hanya mengandalkan event itu membuat peer lama tidak pernah dapat
+/// hold-SCID. Gagal per peer hanya di-log (peer lain tetap diproses).
+fn ensure_hold_scids_for_connected_peers(node: &std::sync::Arc<ldk_node::Node>) -> usize {
+	let mut ensured = 0;
+	let peers: Vec<_> = node
+		.list_peers()
+		.into_iter()
+		.filter(|p| p.is_connected)
+		.map(|p| p.node_id)
+		.collect();
+	for peer in peers {
+		let usable = node
+			.list_channels()
+			.iter()
+			.any(|c| c.counterparty_node_id == peer && c.is_usable);
+		if !usable {
+			continue;
+		}
+		match node.ensure_hold_scid(peer) {
+			Ok(_) => ensured += 1,
+			Err(e) => println!(
+				"[lsp] [hold] ensure_hold_scid gagal untuk {}: {:?}",
+				peer, e
+			),
+		}
+	}
+	ensured
+}
+
+/// Fase 1 — tulis log node (termasuk `[hold]` dari crate) ke stdout
+/// (server.log). Tanpa ini, `log_info!`/`log_error!` dari crate hilang:
+/// builder bawaan tidak memasang logger apa pun, jadi peristiwa penahan
+/// (HTLC HELD / dilepas / digagalkan / dipulihkan) tidak terlihat di log
+/// operator. Hanya Info ke atas — Debug/Trace/Gossip terlalu berisik.
+struct StdoutLogWriter;
+
+impl ldk_node::logger::LogWriter for StdoutLogWriter {
+	fn log<'a>(&self, record: ldk_node::logger::LogRecord<'a>) {
+		match record.level {
+			ldk_node::logger::LogLevel::Info
+			| ldk_node::logger::LogLevel::Warn
+			| ldk_node::logger::LogLevel::Error => {
+				println!("[ldk {:?}] {}", record.level, record.args);
+			},
+			_ => {},
+		}
+	}
+}
+
 fn main() {
 	let network_name = env("LSP_NETWORK", "testnet");
 	let is_mainnet = network_name == "mainnet";
@@ -94,7 +148,28 @@ fn main() {
 
 	let mut builder = Builder::new();
 	builder.set_network(network);
-	builder.set_chain_source_electrum(electrum, None);
+	// Fase 1 — lab regtest: bila LSP_BITCOIND_RPC diisi (mis. "127.0.0.1:18443"),
+	// pakai chain source bitcoind RPC — regtest tidak punya electrs (fork
+	// electrs tidak mengenal network nusacoin-regtest; magic blk regtest
+	// fabfb5da ≠ magic testnet 0b110907). Bila tidak diisi, perilaku lama
+	// (electrum) tidak berubah.
+	if let Ok(bitcoind) = std::env::var("LSP_BITCOIND_RPC") {
+		let (rpc_host, rpc_port) = bitcoind
+			.rsplit_once(':')
+			.expect("LSP_BITCOIND_RPC harus host:port");
+		let rpc_port: u16 = rpc_port.parse().expect("LSP_BITCOIND_RPC: port tidak valid");
+		let rpc_user = env("LSP_BITCOIND_USER", "labuser");
+		let rpc_password = env("LSP_BITCOIND_PASS", "labpass-regtest-only");
+		println!("[lsp] chain source: bitcoind RPC {}:{}", rpc_host, rpc_port);
+		builder.set_chain_source_bitcoind_rpc(
+			rpc_host.to_string(),
+			rpc_port,
+			rpc_user,
+			rpc_password,
+		);
+	} else {
+		builder.set_chain_source_electrum(electrum, None);
+	}
 	builder.set_storage_dir_path(storage);
 	if let Some(sp) = seed_path {
 		println!("[lsp] memakai seed file: {}", sp);
@@ -137,6 +212,8 @@ fn main() {
 	builder.set_max_funding_satoshis(max_funding_nusan);
 	println!("[lsp] batas funding channel masuk: {} nusan", max_funding_nusan);
 	builder.set_liquidity_provider_lsps2(service_config);
+	// Fase 1 — log crate (termasuk [hold]) ke stdout / server.log.
+	builder.set_custom_logger(std::sync::Arc::new(StdoutLogWriter));
 
 	let node = std::sync::Arc::new(builder.build().expect("[lsp] build gagal"));
 	let fund_addr = node.onchain_payment().new_address().expect("[lsp] new_address gagal");
@@ -147,6 +224,12 @@ fn main() {
 	println!("[lsp] node_id={}", node.node_id());
 	node.start().expect("[lsp] start gagal");
 	println!("[lsp] melayani LSPS2, Ctrl+C untuk berhenti");
+	// Fase 1 — sapuan awal hold-SCID (biasanya 0 peer saat start; sapuan
+	// berkala di loop yang menangkap peer yang terkoneksi belakangan).
+	let ensured = ensure_hold_scids_for_connected_peers(&node);
+	if ensured > 0 {
+		println!("[lsp] [hold] hold-SCID dipastikan untuk {} peer (start)", ensured);
+	}
 
 	// API kendali HTTP minimal untuk mesin sewa channel (lihat akhir file).
 	// Aktif hanya bila LSP_CTRL_TOKEN diisi; tanpa token, tidak ada thread
@@ -295,6 +378,11 @@ fn main() {
 	// Diagnostik rig: cetak saldo channel berkala bila LSP_DUMP_CHANNELS diisi.
 	let dump_channels = std::env::var("LSP_DUMP_CHANNELS").is_ok();
 	let mut tick: u64 = 0;
+	// Fase 1 — penahan HTLC: throttle percobaan auto-release per peer
+	// (hex -> Instant) + jadwal sweeper fail eksplisit.
+	let mut release_attempts: HashMap<String, Instant> = HashMap::new();
+	let mut last_hold_sweep = Instant::now();
+	let mut last_hold_ensure = Instant::now();
 	loop {
 		tick += 1;
 		if dump_channels && tick % 100 == 1 {
@@ -400,11 +488,98 @@ fn main() {
 				};
 				if due {
 					println!(
-						"[lsp] WATCHDOG: channel {} (peer {}) sudah {} detik sejak ChannelReady TANPA PaymentForwarded — pembayaran JIT diduga tertahan (penerima mungkin terputus di jendela penerusan); dana pengirim belum sampai dan baru kembali otomatis saat HTLC mendekati kadaluwarsa bila tidak ada pembayaran lanjutan ke penerima yang sama",
+						"[lsp] WATCHDOG: channel {} (peer {}) sudah {} detik sejak ChannelReady TANPA PaymentForwarded — pembayaran JIT diduga tertahan (penerima mungkin terputus di jendela penerusan); dana pengirim belum sampai — TIDAK ada fail-back otomatis untuk HTLC intercept: dana hanya kembali bila HTLC di-fail-kan eksplisit (endpoint /fail-held-htlc / sweeper) atau pengirim menggagalkannya sendiri",
 						ch_id, peer, stuck_secs
 					);
 					*last_alarm = Some(now);
 				}
+			}
+		}
+		// Fase 1 — penahan HTLC, auto-release: bila ada HTLC tertahan dan
+		// peer-nya sudah kembali online (dan channel-nya usable), teruskan
+		// sekarang. Percobaan gagal di-throttle 5 detik per peer agar tidak
+		// spam. (Polling karena tidak ada event peer-connected publik —
+		// lihat laporan spike.)
+		if let Ok(held) = node.list_held_htlcs() {
+			if !held.is_empty() {
+				let mut peers: Vec<String> = held
+					.iter()
+					.map(|h| h.counterparty_node_id.to_string())
+					.collect();
+				peers.sort();
+				peers.dedup();
+				for peer_hex in peers {
+					let online = node.list_peers().iter().any(|p| {
+						p.node_id.to_string() == peer_hex && p.is_connected
+					});
+					if !online {
+						continue;
+					}
+					let throttled = release_attempts.get(&peer_hex).map(|t| {
+						t.elapsed() < Duration::from_secs(5)
+					});
+					if throttled.unwrap_or(false) {
+						continue;
+					}
+					release_attempts.insert(peer_hex.clone(), Instant::now());
+					let peer_id = match ldk_node::bitcoin::secp256k1::PublicKey::from_str(
+						&peer_hex,
+					) {
+						Ok(pk) => pk,
+						Err(_) => continue,
+					};
+					match node.release_held_htlcs_for_peer(peer_id) {
+						Ok((n, errs)) => {
+							if n > 0 {
+								println!(
+									"[lsp] [hold] auto-release: {} HTLC diteruskan ke {}",
+									n, peer_hex
+								);
+							}
+							for e in errs {
+								println!("[lsp] [hold] auto-release: {}", e);
+							}
+						},
+						Err(e) => println!(
+							"[lsp] [hold] auto-release gagal untuk {}: {:?}",
+							peer_hex, e
+						),
+					}
+				}
+			}
+		}
+		// Fase 1 — sapuan hold-SCID berkala (tiap 60 detik): peer yang
+		// reconnect ke channel yang sudah ready tidak memicu ChannelReady.
+		if last_hold_ensure.elapsed() >= Duration::from_secs(60) {
+			last_hold_ensure = Instant::now();
+			let _ = ensure_hold_scids_for_connected_peers(&node);
+		}
+		// Fase 1 — penahan HTLC, sweeper fail eksplisit (tiap 30 detik):
+		// HTLC tertahan yang anggaran CLTV-nya habis digagalkan via
+		// `fail_intercepted_htlc` — satu-satunya jalan fail-back yang
+		// terbukti ada (tidak ada fail-back otomatis untuk HTLC intercept).
+		if last_hold_sweep.elapsed() >= Duration::from_secs(30) {
+			last_hold_sweep = Instant::now();
+			let height = node.status().current_best_block.height;
+			match node.fail_overdue_held_htlcs(height) {
+				Ok((failed, dropped, errs)) => {
+					if failed > 0 {
+						println!(
+							"[lsp] [hold] sweeper: {} HTLC digagalkan (anggaran CLTV habis, tinggi {})",
+							failed, height
+						);
+					}
+					if dropped > 0 {
+						println!(
+							"[lsp] [hold] sweeper: {} catatan basi dibersihkan",
+							dropped
+						);
+					}
+					for e in errs {
+						println!("[lsp] [hold] sweeper: {}", e);
+					}
+				},
+				Err(e) => println!("[lsp] [hold] sweeper gagal: {:?}", e),
 			}
 		}
 		// wait_next_event dengan timeout via polling
@@ -439,6 +614,38 @@ fn main() {
 						},
 						_ => {},
 					}
+				}
+				// Fase 1 — penahan HTLC: tiap channel yang menjadi Ready
+				// memastikan peer-nya punya hold-SCID (idempotent), dan
+				// channel yang tertutup membuang catatan HTLC tertahan peer
+				// itu (tidak lagi bisa diteruskan).
+				match &event {
+					ldk_node::Event::ChannelReady { counterparty_node_id: Some(peer), .. } => {
+						match node.ensure_hold_scid(*peer) {
+							Ok(scid) => println!(
+								"[lsp] [hold] hold-SCID {} tersedia untuk peer {}",
+								scid, peer
+							),
+							Err(e) => println!(
+								"[lsp] [hold] ensure_hold_scid gagal untuk {}: {:?}",
+								peer, e
+							),
+						}
+					},
+					ldk_node::Event::ChannelClosed { counterparty_node_id: Some(peer), .. } => {
+						match node.drop_held_htlcs_for_peer(*peer) {
+							Ok(0) => {},
+							Ok(n) => println!(
+								"[lsp] [hold] {} catatan HTLC tertahan dibuang untuk peer {} (channel tertutup)",
+								n, peer
+							),
+							Err(e) => println!(
+								"[lsp] [hold] drop_held_htlcs_for_peer gagal untuk {}: {:?}",
+								peer, e
+							),
+						}
+					},
+					_ => {},
 				}
 				println!("[lsp] event: {:?}", event);
 				node.event_handled().ok();
@@ -575,6 +782,22 @@ fn ctrl_route(
 		("POST", "/close-channel") => ctrl_close_channel(node, body),
 		("GET", "/balances") => ctrl_balances(node),
 		("POST", "/fail-held-htlc") => ctrl_fail_held_htlc(node, body),
+		// Fase 1 — penahan HTLC (loopback saja, seperti endpoint kendali lain).
+		("GET", "/address") => match node.onchain_payment().new_address() {
+			Ok(addr) => ctrl_json(
+				200,
+				serde_json::json!({"ok": true, "address": addr.to_string()}),
+			),
+			Err(e) => ctrl_err(500, "address_failed", &format!("{:?}", e)),
+		},
+		("POST", "/hold-scid") => ctrl_hold_scid(node, body),
+		("GET", p) if p.starts_with("/hold-scid/") => {
+			ctrl_get_hold_scid(node, &p["/hold-scid/".len()..])
+		},
+		("GET", "/hold-scids") => ctrl_list_hold_scids(node),
+		("GET", "/held-htlcs") => ctrl_held_htlcs(node),
+		("POST", "/release-held") => ctrl_release_held(node, body),
+		("POST", "/release-one") => ctrl_release_one(node, body),
 		_ => ctrl_err(404, "not_found", "endpoint tidak dikenal"),
 	}
 }
@@ -700,6 +923,206 @@ fn ctrl_fail_held_htlc(node: &std::sync::Arc<ldk_node::Node>, body: &[u8]) -> (u
 			"payment_hash": hash_hex,
 		}),
 	)
+}
+
+// =====================================================================
+// Fase 1 — penahan HTLC: endpoint kendali registry hold-SCID +
+// observabilitas HTLC tertahan. (Loopback-only seperti endpoint kendali
+// lain; dipakai operator / mesin sewa / lab — bukan oleh HP langsung.)
+// =====================================================================
+
+fn ctrl_parse_peer_id(v: &serde_json::Value) -> Option<ldk_node::bitcoin::secp256k1::PublicKey> {
+	v.get("peer_id")
+		.and_then(|x| x.as_str())
+		.and_then(|s| ldk_node::bitcoin::secp256k1::PublicKey::from_str(s).ok())
+}
+
+/// POST /hold-scid {"peer_id": "<hex 66>", "cltv_delta": 144?}
+/// -> {"ok": true, "hold_scid": N, "peer_id": "...", "cltv_delta": 144}
+///
+/// Mendaftarkan hold-SCID baru untuk peer (SCID lama peer itu, bila ada,
+/// tetap berlaku — tiap invoice memakai SCID yang terdaftar saat invoice
+/// dibuat). `cltv_delta` opsional (bawaan 144); wajib >= 48
+/// (rust-lightning menolak HTLC di bawah itu).
+fn ctrl_hold_scid(node: &std::sync::Arc<ldk_node::Node>, body: &[u8]) -> (u16, String) {
+	let v = match ctrl_parse_body(body) {
+		Ok(v) => v,
+		Err(e) => return e,
+	};
+	let peer_id = match ctrl_parse_peer_id(&v) {
+		Some(pk) => pk,
+		None => {
+			return ctrl_err(400, "bad_peer_id", "peer_id harus hex 66 karakter (node id)");
+		},
+	};
+	let cltv_delta = match v.get("cltv_delta").and_then(|x| x.as_u64()) {
+		None => 144,
+		Some(d) => d,
+	};
+	if cltv_delta < 48 || cltv_delta > 65_535 {
+		return ctrl_err(
+			400,
+			"bad_cltv_delta",
+			"cltv_delta wajib 48..65535 (minimum rust-lightning 48; target 144)",
+		);
+	}
+	match node.register_hold_scid(peer_id, cltv_delta as u16) {
+		Ok(scid) => ctrl_json(
+			200,
+			serde_json::json!({
+				"ok": true,
+				"hold_scid": scid,
+				"peer_id": peer_id.to_string(),
+				"cltv_delta": cltv_delta,
+			}),
+		),
+		Err(e) => ctrl_err(500, "hold_scid_failed", &format!("{:?}", e)),
+	}
+}
+
+/// GET /hold-scid/<node_id hex 66> -> {"ok": true, "hold_scid": N, "cltv_delta": 144}
+/// Dipakai penerima (lewat mesin sewa / operator) untuk mengambil hold-SCID
+/// + delta yang harus dipakai invoice hold-nya. 404 bila peer belum punya
+/// hold-SCID (belum pernah ChannelReady / register).
+fn ctrl_get_hold_scid(node: &std::sync::Arc<ldk_node::Node>, peer_hex: &str) -> (u16, String) {
+	let peer_id = match ldk_node::bitcoin::secp256k1::PublicKey::from_str(peer_hex.trim()) {
+		Ok(pk) => pk,
+		Err(_) => {
+			return ctrl_err(400, "bad_peer_id", "peer_id harus hex 66 karakter (node id)");
+		},
+	};
+	match node.get_hold_scid(peer_id) {
+		Ok(Some((scid, cltv_delta))) => ctrl_json(
+			200,
+			serde_json::json!({
+				"ok": true,
+				"hold_scid": scid,
+				"peer_id": peer_id.to_string(),
+				"cltv_delta": cltv_delta,
+			}),
+		),
+		Ok(None) => ctrl_err(
+			404,
+			"no_hold_scid",
+			"peer belum punya hold-SCID (belum pernah ChannelReady / register)",
+		),
+		Err(e) => ctrl_err(500, "hold_scid_failed", &format!("{:?}", e)),
+	}
+}
+
+/// GET /hold-scids -> {"ok": true, "hold_scids": [{...}]}
+fn ctrl_list_hold_scids(node: &std::sync::Arc<ldk_node::Node>) -> (u16, String) {
+	match node.list_hold_scids() {
+		Ok(scids) => ctrl_json(
+			200,
+			serde_json::json!({
+				"ok": true,
+				"hold_scids": scids
+					.iter()
+					.map(|(scid, peer, delta)| serde_json::json!({
+						"hold_scid": scid,
+						"peer_id": peer.to_string(),
+						"cltv_delta": delta,
+					}))
+					.collect::<Vec<_>>(),
+			}),
+		),
+		Err(e) => ctrl_err(500, "hold_scids_failed", &format!("{:?}", e)),
+	}
+}
+
+/// GET /held-htlcs -> {"ok": true, "held": [...]} — observabilitas: daftar
+/// HTLC yang sedang ditahan (pemicu FCM di produksi akan membaca ini).
+/// Tiap entri memuat umur blok + perkiraan kedaluwarsa (lihat runbook).
+fn ctrl_held_htlcs(node: &std::sync::Arc<ldk_node::Node>) -> (u16, String) {
+	match node.list_held_htlcs() {
+		Ok(held) => ctrl_json(
+			200,
+			serde_json::json!({
+				"ok": true,
+				"held": held
+					.iter()
+					.map(|h| serde_json::json!({
+						"intercept_id": ctrl_hex(&h.intercept_id),
+						"peer_id": h.counterparty_node_id.to_string(),
+						"channel_id": h.channel_id.map(|c| ctrl_hex(&c.0)),
+						"payment_hash": ctrl_hex(&h.payment_hash.0),
+						"amount_msat": h.amount_msat,
+						"held_at_unix_secs": h.held_at_unix_secs,
+						"held_at_height": h.held_at_height,
+						"cltv_delta": h.cltv_delta,
+						"expiry_height_estimate": h.expiry_height_estimate,
+						"age_blocks": h.age_blocks,
+					}))
+					.collect::<Vec<_>>(),
+			}),
+		),
+		Err(e) => ctrl_err(500, "held_htlcs_failed", &format!("{:?}", e)),
+	}
+}
+
+/// POST /release-held {"peer_id": "<hex 66>"} -> {"ok": true, "released": N, "errors": [...]}
+fn ctrl_release_held(node: &std::sync::Arc<ldk_node::Node>, body: &[u8]) -> (u16, String) {
+	let v = match ctrl_parse_body(body) {
+		Ok(v) => v,
+		Err(e) => return e,
+	};
+	let peer_id = match ctrl_parse_peer_id(&v) {
+		Some(pk) => pk,
+		None => {
+			return ctrl_err(400, "bad_peer_id", "peer_id harus hex 66 karakter (node id)");
+		},
+	};
+	match node.release_held_htlcs_for_peer(peer_id) {
+		Ok((released, errors)) => ctrl_json(
+			200,
+			serde_json::json!({
+				"ok": true,
+				"released": released,
+				"errors": errors,
+			}),
+		),
+		Err(e) => ctrl_err(500, "release_failed", &format!("{:?}", e)),
+	}
+}
+
+/// POST /release-one {"intercept_id": "<hex 64>", "peer_id": "<hex 66>", "amount_msat": N}
+/// -> {"ok": true} — lepas satu HTLC tertahan berdasarkan nilai yang dicatat
+/// operator (berguna pasca-restart bila catatan held sempat hilang: HTLC-nya
+/// sendiri selamat di `ChannelManager`).
+fn ctrl_release_one(node: &std::sync::Arc<ldk_node::Node>, body: &[u8]) -> (u16, String) {
+	let v = match ctrl_parse_body(body) {
+		Ok(v) => v,
+		Err(e) => return e,
+	};
+	let peer_id = match ctrl_parse_peer_id(&v) {
+		Some(pk) => pk,
+		None => {
+			return ctrl_err(400, "bad_peer_id", "peer_id harus hex 66 karakter (node id)");
+		},
+	};
+	let intercept_id = match v
+		.get("intercept_id")
+		.and_then(|x| x.as_str())
+		.and_then(|s| ctrl_parse_hex32(s))
+	{
+		Some(id) => id,
+		None => {
+			return ctrl_err(
+				400,
+				"bad_intercept_id",
+				"intercept_id harus hex 64 karakter",
+			);
+		},
+	};
+	let amount_msat = match v.get("amount_msat").and_then(|x| x.as_u64()) {
+		Some(a) if a > 0 => a,
+		_ => return ctrl_err(400, "bad_amount", "amount_msat wajib diisi (>0)"),
+	};
+	match node.release_held_htlc_by_id(intercept_id, peer_id, amount_msat) {
+		Ok(()) => ctrl_json(200, serde_json::json!({"ok": true})),
+		Err(e) => ctrl_err(500, "release_one_failed", &e),
+	}
 }
 
 fn ctrl_open_channel(node: &std::sync::Arc<ldk_node::Node>, body: &[u8]) -> (u16, String) {

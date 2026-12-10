@@ -137,14 +137,14 @@ use lightning::events::bump_transaction::{Input, Wallet as LdkWallet};
 use lightning::impl_writeable_tlv_based;
 use lightning::ln::chan_utils::{make_funding_redeemscript, FUNDING_TRANSACTION_WITNESS_WEIGHT};
 use lightning::ln::channel_state::{ChannelDetails as LdkChannelDetails, ChannelShutdownState};
-use lightning::ln::channelmanager::PaymentId;
+use lightning::ln::channelmanager::{InterceptId, PaymentId};
 use lightning::ln::funding::SpliceContribution;
 use lightning::ln::msgs::SocketAddress;
 use lightning::routing::gossip::NodeAlias;
 use lightning::util::persist::KVStoreSync;
 use lightning_background_processor::process_events_async;
 use lightning_types::payment::PaymentHash;
-use liquidity::{LSPS1Liquidity, LiquiditySource};
+use liquidity::{HeldHtlcInfo, LSPS1Liquidity, LiquiditySource};
 use logger::{log_debug, log_error, log_info, log_trace, log_warn, LdkLogger, Logger};
 use payment::asynchronous::om_mailbox::OnionMessageMailbox;
 use payment::asynchronous::static_invoice_store::StaticInvoiceStore;
@@ -882,6 +882,7 @@ impl Node {
 			Arc::clone(&self.payment_store),
 			Arc::clone(&self.peer_store),
 			Arc::clone(&self.config),
+			Arc::clone(&self.keys_manager),
 			Arc::clone(&self.is_running),
 			Arc::clone(&self.logger),
 		)
@@ -900,6 +901,7 @@ impl Node {
 			Arc::clone(&self.payment_store),
 			Arc::clone(&self.peer_store),
 			Arc::clone(&self.config),
+			Arc::clone(&self.keys_manager),
 			Arc::clone(&self.is_running),
 			Arc::clone(&self.logger),
 		))
@@ -1072,12 +1074,192 @@ impl Node {
 			None => return 0,
 		};
 		let mut failed = 0;
-		for intercept_id in intercept_ids {
-			if self.channel_manager.fail_intercepted_htlc(intercept_id).is_ok() {
+		for intercept_id in &intercept_ids {
+			if self.channel_manager.fail_intercepted_htlc(*intercept_id).is_ok() {
 				failed += 1;
 			}
 		}
+		// Fase 1 — buang juga catatan penahan untuk intercept yang sama,
+		// supaya /held-htlcs tidak menampilkan HTLC yang sudah digagalkan
+		// (catatan basi bertahan sampai sweeper / reconnect bila tidak).
+		if let Some(liquidity_source) = self.liquidity_source.as_ref() {
+			liquidity_source.drop_held_htlcs_by_ids(&intercept_ids);
+		}
 		failed
+	}
+
+	/// Hapus entri `HeldHtlcMap` untuk hash-hash ini (dipakai sesudah HTLC
+	/// tertahan diteruskan / digagalkan / dibuang lewat jalur hold, supaya
+	/// endpoint fail-cepat tidak mencoba me-fail-kan intercept yang sudah
+	/// tidak ada).
+	fn forget_held_htlc_hashes(&self, hashes: &[PaymentHash]) {
+		if hashes.is_empty() {
+			return;
+		}
+		let mut map = self.held_htlcs.lock().unwrap();
+		for h in hashes {
+			map.remove(h);
+		}
+	}
+
+	/// Issue a fresh intercept SCID for `counterparty_node_id` and register
+	/// it as a hold-SCID with the given invoice CLTV delta. Invoices carrying
+	/// this SCID in their route hint are intercepted by this node and held
+	/// while the peer is offline (or forwarded at once while it is online).
+	///
+	/// `cltv_delta` wajib >= `HOLD_MIN_CLTV_DELTA` (48 — rust-lightning
+	/// menolak HTLC di bawah itu); bila tidak, `Error::InvalidQuantity`.
+	///
+	/// Requires the LSPS2 service to be configured (the hold logic lives in
+	/// the liquidity source).
+	pub fn register_hold_scid(
+		&self, counterparty_node_id: PublicKey, cltv_delta: u16,
+	) -> Result<u64, Error> {
+		if cltv_delta < liquidity::HOLD_MIN_CLTV_DELTA {
+			log_error!(
+				self.logger,
+				"register_hold_scid ditolak: cltv_delta {} < minimum {}",
+				cltv_delta,
+				liquidity::HOLD_MIN_CLTV_DELTA
+			);
+			return Err(Error::InvalidQuantity);
+		}
+		match self.liquidity_source.as_ref() {
+			Some(liquidity_source) => {
+				Ok(liquidity_source.register_hold_scid(counterparty_node_id, cltv_delta))
+			},
+			None => Err(Error::LiquiditySourceUnavailable),
+		}
+	}
+
+	/// Idempotent: kembalikan hold-SCID peer bila sudah ada, atau daftarkan
+	/// yang baru (delta target `HOLD_CLTV_DELTA_TARGET`) bila belum.
+	///
+	/// Requires the LSPS2 service to be configured.
+	pub fn ensure_hold_scid(
+		&self, counterparty_node_id: PublicKey,
+	) -> Result<u64, Error> {
+		match self.liquidity_source.as_ref() {
+			Some(liquidity_source) => {
+				Ok(liquidity_source.ensure_hold_scid(counterparty_node_id))
+			},
+			None => Err(Error::LiquiditySourceUnavailable),
+		}
+	}
+
+	/// Hold-SCID peer beserta delta CLTV-nya, bila sudah terdaftar.
+	///
+	/// Requires the LSPS2 service to be configured.
+	pub fn get_hold_scid(
+		&self, counterparty_node_id: PublicKey,
+	) -> Result<Option<(u64, u16)>, Error> {
+		match self.liquidity_source.as_ref() {
+			Some(liquidity_source) => Ok(liquidity_source.get_hold_scid(&counterparty_node_id)),
+			None => Err(Error::LiquiditySourceUnavailable),
+		}
+	}
+
+	/// Seluruh registry hold-SCID: (scid, peer, cltv_delta).
+	///
+	/// Requires the LSPS2 service to be configured.
+	pub fn list_hold_scids(&self) -> Result<Vec<(u64, PublicKey, u16)>, Error> {
+		match self.liquidity_source.as_ref() {
+			Some(liquidity_source) => Ok(liquidity_source.list_hold_scids()),
+			None => Err(Error::LiquiditySourceUnavailable),
+		}
+	}
+
+	/// Snapshot of all HTLCs currently held for offline peers.
+	///
+	/// Requires the LSPS2 service to be configured.
+	pub fn list_held_htlcs(&self) -> Result<Vec<HeldHtlcInfo>, Error> {
+		match self.liquidity_source.as_ref() {
+			Some(liquidity_source) => Ok(liquidity_source.list_held_htlcs()),
+			None => Err(Error::LiquiditySourceUnavailable),
+		}
+	}
+
+	/// Forward every HTLC held for `counterparty_node_id` through its
+	/// (usable) channel. Returns `(released_count, error_strings)`.
+	///
+	/// Requires the LSPS2 service to be configured.
+	pub fn release_held_htlcs_for_peer(
+		&self, counterparty_node_id: PublicKey,
+	) -> Result<(usize, Vec<String>), Error> {
+		match self.liquidity_source.as_ref() {
+			Some(liquidity_source) => {
+				let (released, errors) =
+					liquidity_source.release_held_htlcs_for_peer(&counterparty_node_id);
+				self.forget_held_htlc_hashes(&released);
+				Ok((released.len(), errors))
+			},
+			None => Err(Error::LiquiditySourceUnavailable),
+		}
+	}
+
+	/// Forward satu HTLC tertahan berdasarkan intercept_id + peer + amount
+	/// yang dicatat operator (dipakai endpoint `/release-one`).
+	///
+	/// Requires the LSPS2 service to be configured.
+	pub fn release_held_htlc_by_id(
+		&self, intercept_id: [u8; 32], counterparty_node_id: PublicKey, amount_msat: u64,
+	) -> Result<(), String> {
+		match self.liquidity_source.as_ref() {
+			Some(liquidity_source) => {
+				let res = liquidity_source.release_held_htlc_by_id(
+					InterceptId(intercept_id),
+					&counterparty_node_id,
+					amount_msat,
+				);
+				if let Ok(Some(payment_hash)) = &res {
+					self.forget_held_htlc_hashes(std::slice::from_ref(payment_hash));
+				}
+				res.map(|_| ())
+			},
+			None => Err("liquidity source unavailable (LSPS2 service not configured)"
+				.to_string()),
+		}
+	}
+
+	/// Gagalkan HTLC tertahan yang anggaran CLTV-nya habis (sweeper eksplisit
+	/// — satu-satunya jalan fail-back yang terbukti ada; tidak ada fail-back
+	/// otomatis untuk HTLC intercept di rust-lightning 0.2.0).
+	/// Mengembalikan `(failed_count, dropped_stale_count, errors)`.
+	/// `current_height` biasanya dari `self.status().current_best_block.height`.
+	///
+	/// Requires the LSPS2 service to be configured.
+	pub fn fail_overdue_held_htlcs(
+		&self, current_height: u32,
+	) -> Result<(usize, usize, Vec<String>), Error> {
+		match self.liquidity_source.as_ref() {
+			Some(liquidity_source) => {
+				let (failed, dropped, errors) =
+					liquidity_source.fail_overdue_held_htlcs(current_height);
+				let mut hashes = failed.clone();
+				hashes.extend(dropped.iter().cloned());
+				self.forget_held_htlc_hashes(&hashes);
+				Ok((failed.len(), dropped.len(), errors))
+			},
+			None => Err(Error::LiquiditySourceUnavailable),
+		}
+	}
+
+	/// Buang semua catatan HTLC tertahan untuk `counterparty_node_id`
+	/// (dipakai saat channel ke peer itu tertutup). Mengembalikan jumlah
+	/// catatan yang dibuang.
+	///
+	/// Requires the LSPS2 service to be configured.
+	pub fn drop_held_htlcs_for_peer(
+		&self, counterparty_node_id: PublicKey,
+	) -> Result<usize, Error> {
+		match self.liquidity_source.as_ref() {
+			Some(liquidity_source) => {
+				let dropped = liquidity_source.drop_held_htlcs_for_peer(&counterparty_node_id);
+				self.forget_held_htlc_hashes(&dropped);
+				Ok(dropped.len())
+			},
+			None => Err(Error::LiquiditySourceUnavailable),
+		}
 	}
 
 	/// Connect to a node on the peer-to-peer network.
