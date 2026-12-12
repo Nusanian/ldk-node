@@ -87,7 +87,7 @@ fn main() {
 		min_channel_lifetime: 36, // ~54 jam @ 90 mnt/block
 		max_client_to_self_delay: 2016,
 		min_payment_size_msat: 1_000_000, // 1.000 nusan
-		max_payment_size_msat: 5_000_000_000, // 5.000.000 nusan
+		max_payment_size_msat: 1_000_000_000_000_000, // 10.000 NUX — rescale plafon JIT ke ekonomi NUX, keputusan NUX 11 Des 2026 (literal lama 0,05 NUX kebawa skala BTC)
 		min_jit_channel_size_msat: 25_000_000, // 25.000 nusan — keputusan NUX 30 Okt 2026 (tahap awal)
 		client_trusts_lsp: true,
 	};
@@ -95,7 +95,7 @@ fn main() {
 	let mut builder = Builder::new();
 	builder.set_network(network);
 	builder.set_chain_source_electrum(electrum, None);
-	builder.set_storage_dir_path(storage);
+	builder.set_storage_dir_path(storage.clone());
 	if let Some(sp) = seed_path {
 		println!("[lsp] memakai seed file: {}", sp);
 		builder.set_entropy_seed_path(sp);
@@ -148,6 +148,23 @@ fn main() {
 	node.start().expect("[lsp] start gagal");
 	println!("[lsp] melayani LSPS2, Ctrl+C untuk berhenti");
 
+	// Registry channel yatim (deteksi pemulihan saldo ELNUX): snapshot
+	// persisten semua channel di direktori storage, supaya channel yang
+	// sudah tertutup paksa tetap bisa dilaporkan ke pemiliknya lewat
+	// GET /channel-yatim/{node_id} walau sudah hilang dari list_channels
+	// dan walau server restart. Lihat bagian "Registry channel yatim".
+	let yatim_registry = std::sync::Arc::new(std::sync::Mutex::new(YatimRegistry::load(
+		std::path::Path::new(&storage).join("channel_yatim.json"),
+	)));
+	{
+		let mut reg = yatim_registry.lock().unwrap();
+		reg.snapshot_channels(&node.list_channels());
+		println!(
+			"[lsp] registry channel yatim: {} entri dimuat/diperbarui",
+			reg.entries.len()
+		);
+	}
+
 	// API kendali HTTP minimal untuk mesin sewa channel (lihat akhir file).
 	// Aktif hanya bila LSP_CTRL_TOKEN diisi; tanpa token, tidak ada thread
 	// dan tidak ada port — perilaku lama tidak berubah.
@@ -158,7 +175,10 @@ fn main() {
 			match ctrl_listen_addr(&listen) {
 				Some(addr) => {
 					let ctrl_node = std::sync::Arc::clone(&node);
-					std::thread::spawn(move || ctrl_serve(ctrl_node, addr, token));
+					let ctrl_registry = std::sync::Arc::clone(&yatim_registry);
+					std::thread::spawn(move || {
+						ctrl_serve(ctrl_node, addr, token, ctrl_registry)
+					});
 					println!("[lsp] API kendali aktif di {}", listen);
 				},
 				None => println!(
@@ -295,8 +315,19 @@ fn main() {
 	// Diagnostik rig: cetak saldo channel berkala bila LSP_DUMP_CHANNELS diisi.
 	let dump_channels = std::env::var("LSP_DUMP_CHANNELS").is_ok();
 	let mut tick: u64 = 0;
+	let mut yatim_last_snapshot = Instant::now();
 	loop {
 		tick += 1;
+		// Snapshot registry channel yatim berkala (saldo klien berubah
+		// tiap pembayaran; snapshot event di bawah menutup celah di
+		// antara, berkala ini jaring pengamannya).
+		if yatim_last_snapshot.elapsed() >= Duration::from_secs(2) {
+			yatim_last_snapshot = Instant::now();
+			yatim_registry
+				.lock()
+				.unwrap()
+				.snapshot_channels(&node.list_channels());
+		}
 		if dump_channels && tick % 100 == 1 {
 			for ch in node.list_channels() {
 				println!(
@@ -411,6 +442,34 @@ fn main() {
 		let mut got_event = false;
 		for _ in 0..20 {
 			if let Some(event) = node.next_event() {
+				// Registry channel yatim: channel tertutup ditandai dari
+				// event (satu-satunya sumber kebenaran penutupan; channel
+				// yang hilang dari list_channels tanpa event TIDAK
+				// ditandai otomatis supaya tidak ada balapan snapshot).
+				match &event {
+					ldk_node::Event::ChannelClosed {
+						channel_id,
+						user_channel_id,
+						counterparty_node_id,
+						..
+					} => {
+						yatim_registry.lock().unwrap().mark_closed(
+							&user_channel_id.0.to_string(),
+							&ctrl_hex(&channel_id.0),
+							counterparty_node_id.map(|p| p.to_string()).as_deref(),
+						);
+					},
+					ldk_node::Event::ChannelReady { .. }
+					| ldk_node::Event::PaymentReceived { .. }
+					| ldk_node::Event::PaymentSuccessful { .. }
+					| ldk_node::Event::PaymentForwarded { .. } => {
+						yatim_registry
+							.lock()
+							.unwrap()
+							.snapshot_channels(&node.list_channels());
+					},
+					_ => {},
+				}
 				if watchdog_on {
 					match &event {
 						ldk_node::Event::ChannelReady {
@@ -489,6 +548,13 @@ fn main() {
 //   GET  /balances               -> {"total_onchain_balance_sats":...,
 //                                    "spendable_onchain_balance_sats":...,
 //                                    "total_anchor_channels_reserve_sats":...}
+//   GET  /channel-yatim/{node_id} -> {"node_id":"...","channels":[
+//                                    {channel_id, funding_txid,
+//                                    funding_vout, saldo_klien_nusan,
+//                                    status:"terbuka"|"tertutup",
+//                                    tx_penutup:null}]} — deteksi channel
+//                                    yatim untuk pemulihan saldo ELNUX;
+//                                    lihat "Registry channel yatim".
 //
 // Catatan open-channel vs HP (verifikasi source, 25 Nov 2026):
 // HP tidak bisa di-dial — pembeli harus sudah TERHUBUNG ke LSP dulu
@@ -560,6 +626,7 @@ fn ctrl_parse_body(body: &[u8]) -> Result<serde_json::Value, (u16, String)> {
 
 fn ctrl_route(
 	node: &std::sync::Arc<ldk_node::Node>, method: &str, path: &str, body: &[u8],
+	registry: &std::sync::Arc<std::sync::Mutex<YatimRegistry>>,
 ) -> (u16, String) {
 	match (method, path) {
 		("GET", "/sehat") => ctrl_json(
@@ -575,6 +642,9 @@ fn ctrl_route(
 		("POST", "/close-channel") => ctrl_close_channel(node, body),
 		("GET", "/balances") => ctrl_balances(node),
 		("POST", "/fail-held-htlc") => ctrl_fail_held_htlc(node, body),
+		("GET", p) if p.starts_with("/channel-yatim/") => {
+			ctrl_channel_yatim(node, registry, &p["/channel-yatim/".len()..])
+		},
 		_ => ctrl_err(404, "not_found", "endpoint tidak dikenal"),
 	}
 }
@@ -865,6 +935,7 @@ fn ctrl_balances(node: &std::sync::Arc<ldk_node::Node>) -> (u16, String) {
 
 fn ctrl_serve(
 	node: std::sync::Arc<ldk_node::Node>, addr: std::net::SocketAddr, token: String,
+	registry: std::sync::Arc<std::sync::Mutex<YatimRegistry>>,
 ) {
 	let listener = match std::net::TcpListener::bind(addr) {
 		Ok(l) => l,
@@ -879,7 +950,8 @@ fn ctrl_serve(
 			Ok(s) => {
 				let n = std::sync::Arc::clone(&node);
 				let t = token.clone();
-				std::thread::spawn(move || ctrl_handle_conn(s, n, t));
+				let r = std::sync::Arc::clone(&registry);
+				std::thread::spawn(move || ctrl_handle_conn(s, n, t, r));
 			},
 			Err(e) => println!("[lsp] API kendali accept gagal: {:?}", e),
 		}
@@ -888,11 +960,12 @@ fn ctrl_serve(
 
 fn ctrl_handle_conn(
 	mut stream: std::net::TcpStream, node: std::sync::Arc<ldk_node::Node>, token: String,
+	registry: std::sync::Arc<std::sync::Mutex<YatimRegistry>>,
 ) {
 	use std::io::Write;
 	let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
 	let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-	let (status, body) = ctrl_handle_conn_inner(&mut stream, &node, &token)
+	let (status, body) = ctrl_handle_conn_inner(&mut stream, &node, &token, &registry)
 		.unwrap_or_else(|| ctrl_err(400, "bad_request", "request HTTP tidak valid"));
 	let reason = match status {
 		200 => "OK",
@@ -912,6 +985,7 @@ fn ctrl_handle_conn(
 
 fn ctrl_handle_conn_inner(
 	stream: &mut std::net::TcpStream, node: &std::sync::Arc<ldk_node::Node>, token: &str,
+	registry: &std::sync::Arc<std::sync::Mutex<YatimRegistry>>,
 ) -> Option<(u16, String)> {
 	use std::io::Read;
 	// Baca header (dibatasi 16 KiB) sampai baris kosong.
@@ -976,7 +1050,296 @@ fn ctrl_handle_conn_inner(
 			));
 		},
 	}
-	Some(ctrl_route(node, method, path, &body))
+	Some(ctrl_route(node, method, path, &body, registry))
+}
+
+// =====================================================================
+// Registry channel yatim + endpoint deteksi pemulihan saldo ELNUX.
+//
+// Latar (rancangan pemulihan saldo ELNUX, Jalur A berbantuan server):
+// user yang menghapus aplikasi lalu memulihkan frasa kehilangan state
+// channel; channel-nya di LSP menjadi yatim dan tertutup paksa otomatis
+// saat klien hasil restore menyambung lagi. ELNUX hasil restore bertanya
+// lewat mesin sewa (tanda tangan node) channel apa saja yang dimiliki
+// Node ID-nya di LSP ini, lalu menyapu saldo `to_remote` dari commitment
+// tx hanya dengan frasanya. Endpoint kendali di sini sumber datanya.
+//
+// Kenapa registry persisten: channel tertutup hilang dari
+// `list_channels`, jadi snapshot channel (peer, channel_id, funding txo,
+// saldo klien terakhir) disimpan atomik di `<storage>/channel_yatim.json`
+// dan selamat restart. Snapshot diambil saat start, berkala 2 detik, dan
+// pada event ChannelReady/PaymentReceived/PaymentSuccessful/
+// PaymentForwarded; penutupan ditandai HANYA dari event ChannelClosed.
+//
+// Data yang TIDAK tersedia dari LDK (terverifikasi source rust-lightning
+// 0.2.0): event ChannelClosed hanya membawa channel_id, user_channel_id,
+// counterparty_node_id, dan ClosureReason — TIDAK ada txid transaksi
+// penutup/commitment. Karena itu `tx_penutup` selalu null dari LSP;
+// mesin sewa/ELNUX menyelesaikannya lewat electrs outspend dari funding
+// txo (output funding dibelanjakan commitment/closing tx).
+//
+// Saldo klien: `ChannelDetails.counterparty_balance_msat` (field tambahan
+// fork ini di src/types.rs) — saldo non-HTLC pihak lawan sebelum fee
+// commitment, diturunkan persis dari kapasitas + reserve + HTLC pending.
+// `saldo_klien_nusan` = nilai itu / 1000 (lantai). Nominal akhir yang
+// bisa disapu adalah output `to_remote` commitment (saldo ini dikurangi
+// fee commitment bila klien pendana channel); ELNUX memverifikasi script
+// + nominal dari tx-nya sendiri sebelum menandatangani sapuan.
+//
+// Batas jujur:
+// - Channel yang sudah tertutup SEBELUM binary ini pertama jalan tidak
+//   ada di registry dan tidak terdeteksi. Channel yang masih terbuka
+//   saat deploy tertangkap snapshot pertama.
+// - Entri tertutup disimpan tanpa batas waktu (server tidak tahu kapan
+//   user selesai menyapu); ukurannya kecil (satu baris per channel).
+// - Saringan per node_id persis: registry tidak membocorkan channel
+//   peer lain.
+// =====================================================================
+
+#[derive(Clone, Debug, PartialEq)]
+struct YatimEntry {
+	user_channel_id: String,
+	node_id: String,
+	channel_id: String,
+	funding_txid: String,
+	funding_vout: u32,
+	saldo_klien_nusan: u64,
+	status: String, // "terbuka" | "tertutup"
+	tx_penutup: Option<String>,
+	updated_unix: u64,
+}
+
+impl YatimEntry {
+	fn to_json(&self) -> serde_json::Value {
+		serde_json::json!({
+			"user_channel_id": self.user_channel_id,
+			"node_id": self.node_id,
+			"channel_id": self.channel_id,
+			"funding_txid": self.funding_txid,
+			"funding_vout": self.funding_vout,
+			"saldo_klien_nusan": self.saldo_klien_nusan,
+			"status": self.status,
+			"tx_penutup": self.tx_penutup,
+			"updated_unix": self.updated_unix,
+		})
+	}
+
+	fn from_json(v: &serde_json::Value) -> Option<Self> {
+		Some(YatimEntry {
+			user_channel_id: v.get("user_channel_id")?.as_str()?.to_string(),
+			node_id: v.get("node_id")?.as_str()?.to_lowercase(),
+			channel_id: v.get("channel_id")?.as_str()?.to_string(),
+			funding_txid: v.get("funding_txid")?.as_str()?.to_string(),
+			funding_vout: v.get("funding_vout")?.as_u64()? as u32,
+			saldo_klien_nusan: v.get("saldo_klien_nusan")?.as_u64()?,
+			status: v.get("status")?.as_str()?.to_string(),
+			tx_penutup: v
+				.get("tx_penutup")
+				.and_then(|x| x.as_str())
+				.map(|s| s.to_string()),
+			updated_unix: v.get("updated_unix").and_then(|x| x.as_u64()).unwrap_or(0),
+		})
+	}
+
+	/// Bentuk publik untuk respons endpoint (tanpa kunci internal).
+	fn to_public_json(&self) -> serde_json::Value {
+		serde_json::json!({
+			"channel_id": self.channel_id,
+			"funding_txid": self.funding_txid,
+			"funding_vout": self.funding_vout,
+			"saldo_klien_nusan": self.saldo_klien_nusan,
+			"status": self.status,
+			"tx_penutup": self.tx_penutup,
+		})
+	}
+}
+
+fn yatim_now_unix() -> u64 {
+	std::time::SystemTime::now()
+		.duration_since(std::time::UNIX_EPOCH)
+		.map(|d| d.as_secs())
+		.unwrap_or(0)
+}
+
+fn yatim_entry_from_channel(ch: &ldk_node::ChannelDetails) -> Option<YatimEntry> {
+	let funding = ch.funding_txo.as_ref()?;
+	Some(YatimEntry {
+		user_channel_id: ch.user_channel_id.0.to_string(),
+		node_id: ch.counterparty_node_id.to_string(),
+		channel_id: ctrl_hex(&ch.channel_id.0),
+		funding_txid: funding.txid.to_string(),
+		funding_vout: funding.vout,
+		saldo_klien_nusan: ch.counterparty_balance_msat / 1000,
+		status: "terbuka".to_string(),
+		tx_penutup: None,
+		updated_unix: yatim_now_unix(),
+	})
+}
+
+struct YatimRegistry {
+	path: std::path::PathBuf,
+	entries: HashMap<String, YatimEntry>, // kunci: user_channel_id
+}
+
+impl YatimRegistry {
+	fn load(path: std::path::PathBuf) -> Self {
+		let mut entries = HashMap::new();
+		match std::fs::read_to_string(&path) {
+			Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
+				Ok(v) => {
+					if let Some(arr) = v.get("entries").and_then(|x| x.as_array()) {
+						for item in arr {
+							if let Some(e) = YatimEntry::from_json(item) {
+								entries.insert(e.user_channel_id.clone(), e);
+							}
+						}
+					}
+				},
+				Err(e) => println!(
+					"[lsp] PERINGATAN: registry channel yatim {:?} rusak ({}), mulai kosong",
+					path, e
+				),
+			},
+			Err(_) => {}, // belum ada = pertama jalan
+		}
+		YatimRegistry { path, entries }
+	}
+
+	/// Simpan atomik: tulis file sementara di direktori sama lalu rename.
+	fn save(&self) {
+		let mut list: Vec<serde_json::Value> =
+			self.entries.values().map(|e| e.to_json()).collect();
+		list.sort_by(|a, b| {
+			a["funding_txid"].as_str().cmp(&b["funding_txid"].as_str())
+		});
+		let body = serde_json::json!({"entries": list}).to_string();
+		if let Some(parent) = self.path.parent() {
+			let _ = std::fs::create_dir_all(parent);
+		}
+		let tmp = self.path.with_extension("json.tmp");
+		if let Err(e) = std::fs::write(&tmp, body)
+			.and_then(|_| std::fs::rename(&tmp, &self.path))
+		{
+			println!("[lsp] PERINGATAN: gagal menyimpan registry channel yatim: {}", e);
+		}
+	}
+
+	fn upsert_entries(&mut self, fresh: Vec<YatimEntry>) {
+		let mut changed = false;
+		for e in fresh {
+			match self.entries.get(&e.user_channel_id) {
+				Some(old)
+					if old.node_id == e.node_id
+						&& old.channel_id == e.channel_id
+						&& old.funding_txid == e.funding_txid
+						&& old.funding_vout == e.funding_vout
+						&& old.saldo_klien_nusan == e.saldo_klien_nusan
+						&& old.status == e.status => {},
+				_ => {
+					self.entries.insert(e.user_channel_id.clone(), e);
+					changed = true;
+				},
+			}
+		}
+		if changed {
+			self.save();
+		}
+	}
+
+	fn snapshot_channels(&mut self, channels: &[ldk_node::ChannelDetails]) {
+		let fresh: Vec<YatimEntry> =
+			channels.iter().filter_map(yatim_entry_from_channel).collect();
+		self.upsert_entries(fresh);
+	}
+
+	fn mark_closed(
+		&mut self, user_channel_id: &str, channel_id: &str, counterparty: Option<&str>,
+	) {
+		let key = if self.entries.contains_key(user_channel_id) {
+			Some(user_channel_id.to_string())
+		} else {
+			self.entries
+				.values()
+				.find(|e| e.channel_id == channel_id)
+				.map(|e| e.user_channel_id.clone())
+		};
+		match key {
+			Some(k) => {
+				let e = self.entries.get_mut(&k).unwrap();
+				if e.status != "tertutup" {
+					e.status = "tertutup".to_string();
+					e.updated_unix = yatim_now_unix();
+					println!(
+						"[lsp] registry channel yatim: channel {} (peer {}) ditandai tertutup, saldo klien terakhir {} nusan",
+						e.channel_id, e.node_id, e.saldo_klien_nusan
+					);
+					self.save();
+				}
+			},
+			None => println!(
+				"[lsp] PERINGATAN: ChannelClosed untuk channel {} (peer {:?}) tidak ada di registry yatim — funding/saldo tidak diketahui, tidak dicatat",
+				channel_id, counterparty
+			),
+		}
+	}
+
+	fn closed_for_node(&self, node_id: &str) -> Vec<YatimEntry> {
+		self.entries
+			.values()
+			.filter(|e| e.node_id == node_id && e.status == "tertutup")
+			.cloned()
+			.collect()
+	}
+}
+
+/// Gabung channel hidup (terbuka, data segar) + entri registry tertutup.
+/// Entri tertutup yang user_channel_id-nya masih hidup tidak digandakan.
+fn yatim_merge(live: Vec<YatimEntry>, closed: Vec<YatimEntry>) -> Vec<YatimEntry> {
+	let live_ids: std::collections::HashSet<String> =
+		live.iter().map(|e| e.user_channel_id.clone()).collect();
+	let mut out = live;
+	for e in closed {
+		if !live_ids.contains(&e.user_channel_id) {
+			out.push(e);
+		}
+	}
+	out.sort_by(|a, b| a.funding_txid.cmp(&b.funding_txid));
+	out
+}
+
+fn ctrl_channel_yatim(
+	node: &std::sync::Arc<ldk_node::Node>,
+	registry: &std::sync::Arc<std::sync::Mutex<YatimRegistry>>,
+	node_id_hex: &str,
+) -> (u16, String) {
+	let node_id = node_id_hex.trim().to_lowercase();
+	let peer = match ldk_node::bitcoin::secp256k1::PublicKey::from_str(&node_id) {
+		Ok(pk) if node_id.len() == 66 => pk,
+		_ => {
+			return ctrl_err(400, "bad_node_id", "node_id harus hex 66 karakter");
+		},
+	};
+	let channels = node.list_channels();
+	let live: Vec<YatimEntry> = channels
+		.iter()
+		.filter(|ch| ch.counterparty_node_id == peer)
+		.filter_map(yatim_entry_from_channel)
+		.collect();
+	let closed = {
+		let mut reg = registry.lock().unwrap();
+		// Segarkan registry dari keadaan hidup sebelum menjawab, supaya
+		// snapshot saldo terakhir selalu mutakhir.
+		reg.snapshot_channels(&channels);
+		reg.closed_for_node(&node_id)
+	};
+	let merged = yatim_merge(live, closed);
+	ctrl_json(
+		200,
+		serde_json::json!({
+			"node_id": node_id,
+			"channels": merged.iter().map(|e| e.to_public_json()).collect::<Vec<_>>(),
+		}),
+	)
 }
 
 #[cfg(test)]
@@ -1003,6 +1366,71 @@ mod ctrl_tests {
 		assert!(ctrl_listen_addr("163.245.193.102:19738").is_none());
 		assert!(ctrl_listen_addr("localhost:19738").is_none());
 		assert!(ctrl_listen_addr("bukan-alamat").is_none());
+	}
+
+	fn yatim_entry(ucid: &str, node: &str, saldo: u64) -> YatimEntry {
+		YatimEntry {
+			user_channel_id: ucid.to_string(),
+			node_id: node.to_string(),
+			channel_id: format!("{:064x}", ucid.parse::<u64>().unwrap_or(1)),
+			funding_txid: format!("{:064x}", ucid.parse::<u64>().unwrap_or(1) + 100),
+			funding_vout: 0,
+			saldo_klien_nusan: saldo,
+			status: "terbuka".to_string(),
+			tx_penutup: None,
+			updated_unix: 1,
+		}
+	}
+
+	#[test]
+	fn yatim_registry_snapshot_tutup_dan_saring_peer() {
+		let dir = std::env::temp_dir()
+			.join(format!("yatim-test-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		let path = dir.join("channel_yatim.json");
+		let node_a = "02".to_string() + &"aa".repeat(32);
+		let node_b = "03".to_string() + &"bb".repeat(32);
+		{
+			let mut reg = YatimRegistry::load(path.clone());
+			reg.upsert_entries(vec![
+				yatim_entry("1", &node_a, 4_750_000),
+				yatim_entry("2", &node_b, 100_000),
+			]);
+			// Saldo berubah -> snapshot berikutnya memperbarui.
+			reg.upsert_entries(vec![yatim_entry("1", &node_a, 4_700_000)]);
+			reg.mark_closed("1", "tidak-pakai", Some(&node_a));
+			// Channel tak dikenal: tidak dicatat, tidak panik.
+			reg.mark_closed("999", "ff", None);
+			let closed_a = reg.closed_for_node(&node_a);
+			assert_eq!(closed_a.len(), 1);
+			assert_eq!(closed_a[0].saldo_klien_nusan, 4_700_000);
+			assert_eq!(closed_a[0].status, "tertutup");
+			assert!(reg.closed_for_node(&node_b).is_empty());
+		}
+		// Selamat restart: muat ulang dari disk.
+		let reg = YatimRegistry::load(path.clone());
+		assert_eq!(reg.entries.len(), 2);
+		assert_eq!(reg.closed_for_node(&node_a).len(), 1);
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn yatim_merge_tidak_menggandakan_yang_hidup() {
+		let node = "02".to_string() + &"aa".repeat(32);
+		let live = vec![yatim_entry("1", &node, 500)];
+		let mut closed_dup = yatim_entry("1", &node, 500);
+		closed_dup.status = "tertutup".to_string();
+		let mut closed_other = yatim_entry("2", &node, 700);
+		closed_other.status = "tertutup".to_string();
+		let merged = yatim_merge(live, vec![closed_dup, closed_other]);
+		assert_eq!(merged.len(), 2);
+		assert_eq!(merged[0].status, "terbuka");
+		assert_eq!(merged[1].status, "tertutup");
+		// Bentuk publik tidak membawa kunci internal.
+		let pub_json = merged[0].to_public_json();
+		assert!(pub_json.get("user_channel_id").is_none());
+		assert_eq!(pub_json["saldo_klien_nusan"], 500);
+		assert!(pub_json["tx_penutup"].is_null());
 	}
 
 	#[test]
