@@ -15,7 +15,7 @@ use bdk_chain::bdk_core::spk_client::{
 };
 use bdk_electrum::BdkElectrumClient;
 use bdk_wallet::{KeychainKind as BdkKeyChainKind, Update as BdkUpdate};
-use bitcoin::{FeeRate, Network, Script, ScriptBuf, Transaction, Txid};
+use bitcoin::{FeeRate, Script, ScriptBuf, Transaction, Txid};
 use electrum_client::{
 	Batch, Client as ElectrumClient, ConfigBuilder as ElectrumConfigBuilder, ElectrumApi,
 };
@@ -30,8 +30,8 @@ use crate::config::{
 };
 use crate::error::Error;
 use crate::fee_estimator::{
-	apply_post_estimation_adjustments, get_all_conf_targets, get_num_block_defaults_for_target,
-	ConfirmationTarget, OnchainFeeEstimator,
+	apply_post_estimation_adjustments, fallback_fee_rate_cache, get_all_conf_targets,
+	get_num_block_defaults_for_target, ConfirmationTarget, OnchainFeeEstimator,
 };
 use crate::io::utils::write_node_metrics;
 use crate::logger::{log_bytes, log_error, log_info, log_trace, LdkLogger, Logger};
@@ -584,35 +584,57 @@ impl ElectrumRuntimeClient {
 			spawn_fut,
 		);
 
-		let raw_estimates_btc_kvb = timeout_fut
-			.await
-			.map_err(|e| {
-				log_error!(self.logger, "Updating fee rate estimates timed out: {}", e);
-				Error::FeerateEstimationUpdateTimeout
-			})?
-			.map_err(|e| {
-				log_error!(self.logger, "Failed to retrieve fee rate estimates: {}", e);
-				Error::FeerateEstimationUpdateFailed
-			})?
-			.map_err(|e| {
-				log_error!(self.logger, "Failed to retrieve fee rate estimates: {}", e);
-				Error::FeerateEstimationUpdateFailed
-			})?;
+		// Nusacoin patch: kegagalan batch estimasi TIDAK menggagalkan
+		// start node. electrs menjawab `estimatefee` dengan error
+		// JSON-RPC (bukan nilai -1) bila estimator daemon belum punya
+		// data terkonfirmasi — keadaan normal di jaringan mining
+		// terjadwal bervolume rendah (testnet 11 Des 2026: LSP tidak
+		// bisa start sama sekali). Fallback per-nilai di bawah tidak
+		// pernah tercapai karena batch-nya gagal total. Sekarang:
+		// error/timeout -> cache fallback penuh + log; hasil tidak
+		// lengkap -> nilai yang ada dipakai, target yang hilang diisi
+		// fallback. Berlaku semua jaringan termasuk mainnet (mining
+		// mainnet juga terjadwal; tip basi bisa membuat estimator
+		// error). Cache berikutnya menggantikan fallback begitu
+		// estimator pulih.
+		let raw_estimates_btc_kvb = match timeout_fut.await {
+			Ok(Ok(Ok(estimates))) => estimates,
+			Ok(Ok(Err(e))) => {
+				log_error!(
+					self.logger,
+					"Failed to retrieve fee rate estimates: {}. Falling back to default fee rates; node continues to operate.",
+					e
+				);
+				return Ok(fallback_fee_rate_cache());
+			},
+			Ok(Err(e)) => {
+				log_error!(
+					self.logger,
+					"Failed to retrieve fee rate estimates (task join error): {}. Falling back to default fee rates; node continues to operate.",
+					e
+				);
+				return Ok(fallback_fee_rate_cache());
+			},
+			Err(e) => {
+				log_error!(
+					self.logger,
+					"Updating fee rate estimates timed out: {}. Falling back to default fee rates; node continues to operate.",
+					e
+				);
+				return Ok(fallback_fee_rate_cache());
+			},
+		};
 
-		if raw_estimates_btc_kvb.len() != confirmation_targets.len()
-			&& self.config.network == Network::Bitcoin
-		{
-			// Ensure we fail if we didn't receive all estimates.
-			debug_assert!(false,
-				"Electrum server didn't return all expected results. This is disallowed on Mainnet."
+		if raw_estimates_btc_kvb.len() != confirmation_targets.len() {
+			log_error!(
+				self.logger,
+				"Electrum server returned {} of {} fee rate estimates; missing targets fall back to default fee rates.",
+				raw_estimates_btc_kvb.len(),
+				confirmation_targets.len()
 			);
-			log_error!(self.logger,
-				"Failed to retrieve fee rate estimates: Electrum server didn't return all expected results. This is disallowed on Mainnet."
-			);
-			return Err(Error::FeerateEstimationUpdateFailed);
 		}
 
-		let mut new_fee_rate_cache = HashMap::with_capacity(10);
+		let mut new_fee_rate_cache = fallback_fee_rate_cache();
 		for (target, raw_fee_rate_btc_per_kvb) in
 			confirmation_targets.into_iter().zip(raw_estimates_btc_kvb.into_iter())
 		{
