@@ -480,7 +480,7 @@ impl Bolt11Payment {
 		let mut invoice_builder = InvoiceBuilder::new(currency)
 			.invoice_description(description.clone())
 			.payment_hash(payment_hash)
-			.payment_secret(payment_secret)
+			.payment_secret(payment_secret.clone())
 			.current_timestamp()
 			.min_final_cltv_expiry_delta(min_final_cltv_expiry_delta.into())
 			.expiry_time(Duration::from_secs(expiry_secs.into()))
@@ -496,6 +496,29 @@ impl Bolt11Payment {
 				log_error!(self.logger, "Failed to build and sign hold invoice: {}", e);
 				Error::InvoiceCreationFailed
 			})?;
+		// Register the payment in the store, mirroring receive_inner:
+		// without this the PaymentClaimed handler's store update hits
+		// NotFound and the claimed payment never appears in
+		// list_payments/history, even though the balance increased
+		// (field finding 13 Dec 2026, ELNUX build 133).
+		let payment_hash = PaymentHash(invoice.payment_hash().to_byte_array());
+		let preimage = self
+			.channel_manager
+			.get_payment_preimage(payment_hash, payment_secret.clone())
+			.ok();
+		let payment = PaymentDetails::new(
+			PaymentId(payment_hash.0),
+			PaymentKind::Bolt11 {
+				hash: payment_hash,
+				preimage,
+				secret: Some(payment_secret),
+			},
+			Some(amount_msat),
+			None,
+			PaymentDirection::Inbound,
+			PaymentStatus::Pending,
+		);
+		self.payment_store.insert(payment)?;
 		log_info!(self.logger, "Hold invoice created: {}", invoice);
 		Ok(maybe_wrap(invoice))
 	}
