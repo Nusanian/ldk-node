@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bdk_esplora::EsploraAsyncExt;
-use bitcoin::{FeeRate, Network, Script, Transaction, Txid};
+use bitcoin::{FeeRate, Script, Transaction, Txid};
 use esplora_client::AsyncClient as EsploraAsyncClient;
 use lightning::chain::{Confirm, Filter, WatchedOutput};
 use lightning::util::ser::Writeable;
@@ -23,8 +23,8 @@ use crate::config::{
 	FEE_RATE_CACHE_UPDATE_TIMEOUT_SECS, LDK_WALLET_SYNC_TIMEOUT_SECS, TX_BROADCAST_TIMEOUT_SECS,
 };
 use crate::fee_estimator::{
-	apply_post_estimation_adjustments, get_all_conf_targets, get_num_block_defaults_for_target,
-	OnchainFeeEstimator,
+	apply_post_estimation_adjustments, fallback_fee_rate_cache, get_all_conf_targets,
+	get_num_block_defaults_for_target, OnchainFeeEstimator,
 };
 use crate::io::utils::write_node_metrics;
 use crate::logger::{log_bytes, log_error, log_info, log_trace, LdkLogger, Logger};
@@ -289,32 +289,48 @@ impl EsploraChainSource {
 
 	pub(crate) async fn update_fee_rate_estimates(&self) -> Result<(), Error> {
 		let now = Instant::now();
-		let estimates = tokio::time::timeout(
+		// Nusacoin patch (setara jalur electrum): kegagalan estimasi
+		// tidak menggagalkan start node di jaringan mana pun; cache
+		// fallback dipakai sampai estimator pulih. Lihat
+		// `fallback_fee_rate_cache`.
+		let estimates = match tokio::time::timeout(
 			Duration::from_secs(FEE_RATE_CACHE_UPDATE_TIMEOUT_SECS),
 			self.esplora_client.get_fee_estimates(),
 		)
 		.await
-		.map_err(|e| {
-			log_error!(self.logger, "Updating fee rate estimates timed out: {}", e);
-			Error::FeerateEstimationUpdateTimeout
-		})?
-		.map_err(|e| {
-			log_error!(self.logger, "Failed to retrieve fee rate estimates: {}", e);
-			Error::FeerateEstimationUpdateFailed
-		})?;
-
-		if estimates.is_empty() && self.config.network == Network::Bitcoin {
-			// Ensure we fail if we didn't receive any estimates.
-			log_error!(
-						self.logger,
-						"Failed to retrieve fee rate estimates: empty fee estimates are dissallowed on Mainnet.",
-					);
-			return Err(Error::FeerateEstimationUpdateFailed);
-		}
+		{
+			Ok(Ok(estimates)) if !estimates.is_empty() => estimates,
+			Ok(Ok(_)) => {
+				log_error!(
+					self.logger,
+					"Failed to retrieve fee rate estimates: empty fee estimates. Falling back to default fee rates; node continues to operate."
+				);
+				self.fee_estimator.set_fee_rate_cache(fallback_fee_rate_cache());
+				return Ok(());
+			},
+			Ok(Err(e)) => {
+				log_error!(
+					self.logger,
+					"Failed to retrieve fee rate estimates: {}. Falling back to default fee rates; node continues to operate.",
+					e
+				);
+				self.fee_estimator.set_fee_rate_cache(fallback_fee_rate_cache());
+				return Ok(());
+			},
+			Err(e) => {
+				log_error!(
+					self.logger,
+					"Updating fee rate estimates timed out: {}. Falling back to default fee rates; node continues to operate.",
+					e
+				);
+				self.fee_estimator.set_fee_rate_cache(fallback_fee_rate_cache());
+				return Ok(());
+			},
+		};
 
 		let confirmation_targets = get_all_conf_targets();
 
-		let mut new_fee_rate_cache = HashMap::with_capacity(10);
+		let mut new_fee_rate_cache = fallback_fee_rate_cache();
 		for target in confirmation_targets {
 			let num_blocks = get_num_block_defaults_for_target(target);
 

@@ -137,6 +137,29 @@ pub(crate) fn get_all_conf_targets() -> [ConfirmationTarget; 10] {
 	]
 }
 
+/// Cache feerate fallback penuh dari tabel fallback per-target di atas.
+///
+/// Dipakai chain source (electrum/esplora/bitcoind) bila estimasi fee
+/// gagal total — mis. electrs menjawab `estimatefee` dengan error
+/// JSON-RPC karena estimator daemon belum punya data terkonfirmasi
+/// (kasus testnet Nusacoin 11 Des 2026: mining terjadwal + volume
+/// nyaris nol membuat LSP tidak bisa start sama sekali). Nilai per
+/// target sama persis dengan yang dipakai `OnchainFeeEstimator` saat
+/// cache kosong, jadi perilaku fee tidak berubah; bedanya node bisa
+/// start dan beroperasi, dan cache berikutnya menggantikan fallback
+/// begitu estimator pulih. Berlaku semua jaringan termasuk mainnet:
+/// mining Nusacoin mainnet juga terjadwal, tip basi berhari-hari bisa
+/// membuat estimator error — node hidup dengan fallback + log lebih
+/// aman daripada node mati.
+pub(crate) fn fallback_fee_rate_cache() -> HashMap<ConfirmationTarget, FeeRate> {
+	get_all_conf_targets()
+		.into_iter()
+		.map(|target| {
+			(target, FeeRate::from_sat_per_kwu(get_fallback_rate_for_target(target) as u64))
+		})
+		.collect()
+}
+
 pub(crate) fn apply_post_estimation_adjustments(
 	target: ConfirmationTarget, estimated_rate: FeeRate,
 ) -> FeeRate {
@@ -162,5 +185,42 @@ pub(crate) fn apply_post_estimation_adjustments(
 			FeeRate::from_sat_per_kwu(slightly_bump)
 		},
 		_ => estimated_rate,
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn fallback_cache_covers_all_targets_with_table_values() {
+		let cache = fallback_fee_rate_cache();
+		assert_eq!(cache.len(), get_all_conf_targets().len());
+		for target in get_all_conf_targets() {
+			assert_eq!(
+				cache.get(&target).map(|r| r.to_sat_per_kwu()),
+				Some(get_fallback_rate_for_target(target) as u64),
+				"target {:?}",
+				target
+			);
+		}
+	}
+
+	#[test]
+	fn fallback_cache_matches_empty_cache_estimator_behavior() {
+		// Cache fallback eksplisit tidak boleh mengubah perilaku fee
+		// dibanding cache kosong (yang selama ini sudah memakai tabel
+		// fallback yang sama di estimate_fee_rate).
+		let empty = OnchainFeeEstimator::new();
+		let with_fallback = OnchainFeeEstimator::new();
+		with_fallback.set_fee_rate_cache(fallback_fee_rate_cache());
+		for target in get_all_conf_targets() {
+			assert_eq!(
+				empty.estimate_fee_rate(target),
+				with_fallback.estimate_fee_rate(target),
+				"target {:?}",
+				target
+			);
+		}
 	}
 }

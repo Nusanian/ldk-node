@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::prelude::BASE64_STANDARD;
 use base64::Engine;
-use bitcoin::{BlockHash, FeeRate, Network, Transaction, Txid};
+use bitcoin::{BlockHash, FeeRate, Transaction, Txid};
 use lightning::chain::chaininterface::ConfirmationTarget as LdkConfirmationTarget;
 use lightning::chain::{BestBlock, Listen};
 use lightning::util::ser::Writeable;
@@ -33,8 +33,8 @@ use crate::config::{
 	BitcoindRestClientConfig, Config, FEE_RATE_CACHE_UPDATE_TIMEOUT_SECS, TX_BROADCAST_TIMEOUT_SECS,
 };
 use crate::fee_estimator::{
-	apply_post_estimation_adjustments, get_all_conf_targets, get_num_block_defaults_for_target,
-	ConfirmationTarget, OnchainFeeEstimator,
+	apply_post_estimation_adjustments, get_all_conf_targets, get_fallback_rate_for_target,
+	get_num_block_defaults_for_target, ConfirmationTarget, OnchainFeeEstimator,
 };
 use crate::io::utils::write_node_metrics;
 use crate::logger::{log_bytes, log_error, log_info, log_trace, LdkLogger, Logger};
@@ -478,18 +478,30 @@ impl BitcoindChainSource {
 	}
 
 	pub(super) async fn update_fee_rate_estimates(&self) -> Result<(), Error> {
+		// Nusacoin patch (setara jalur electrum/esplora): timeout/error
+		// estimasi per-target menjadi nilai Err yang ditangani fallback
+		// di bawah, bukan propagasi yang menggagalkan start node.
 		macro_rules! get_fee_rate_update {
 			($estimation_fut:expr) => {{
-				let update_res = tokio::time::timeout(
+				match tokio::time::timeout(
 					Duration::from_secs(FEE_RATE_CACHE_UPDATE_TIMEOUT_SECS),
 					$estimation_fut,
 				)
 				.await
-				.map_err(|e| {
-					log_error!(self.logger, "Updating fee rate estimates timed out: {}", e);
-					Error::FeerateEstimationUpdateTimeout
-				})?;
-				update_res
+				{
+					Ok(update_res) => update_res,
+					Err(e) => {
+						log_error!(
+							self.logger,
+							"Updating fee rate estimates timed out: {}",
+							e
+						);
+						Err(std::io::Error::new(
+							std::io::ErrorKind::TimedOut,
+							"fee rate estimation timed out",
+						))
+					},
+				}
 			}};
 		}
 		let confirmation_targets = get_all_conf_targets();
@@ -528,32 +540,24 @@ impl BitcoindChainSource {
 				},
 			};
 
-			let fee_rate = match (fee_rate_update_res, self.config.network) {
-				(Ok(rate), _) => rate,
-				(Err(e), Network::Bitcoin) => {
-					// Strictly fail on mainnet.
-					log_error!(self.logger, "Failed to retrieve fee rate estimates: {}", e);
-					return Err(Error::FeerateEstimationUpdateFailed);
-				},
-				(Err(e), n) if n == Network::Regtest || n == Network::Signet => {
-					// On regtest/signet we just fall back to the usual 1 sat/vb == 250
-					// sat/kwu default.
-					log_error!(
-								self.logger,
-								"Failed to retrieve fee rate estimates: {}. Falling back to default of 1 sat/vb.",
-								e,
-							);
-					FeeRate::from_sat_per_kwu(250)
-				},
-				(Err(e), _) => {
-					// On testnet `estimatesmartfee` can be unreliable so we just skip in
-					// case of a failure, which will have us falling back to defaults.
+			let fee_rate = match fee_rate_update_res {
+				Ok(rate) => rate,
+				Err(e) => {
+					// Nusacoin patch: semua jaringan (termasuk mainnet)
+					// memakai fallback tabel per-target yang sama dengan
+					// cache kosong, bukan gagal start / melewatkan
+					// pembaruan. Estimator daemon jaringan mining
+					// terjadwal bisa error berhari-hari; node hidup
+					// dengan fallback + log lebih aman. Cache
+					// berikutnya menggantikan fallback begitu
+					// estimator pulih. Lihat `fallback_fee_rate_cache`.
 					log_error!(
 						self.logger,
-						"Failed to retrieve fee rate estimates: {}. Falling back to defaults.",
-						e,
+						"Failed to retrieve fee rate estimates for {:?}: {}. Falling back to default fee rate; node continues to operate.",
+						target,
+						e
 					);
-					return Ok(());
+					FeeRate::from_sat_per_kwu(get_fallback_rate_for_target(target) as u64)
 				},
 			};
 

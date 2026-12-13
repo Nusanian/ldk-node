@@ -398,10 +398,57 @@ pub struct ChannelDetails {
 	pub inbound_htlc_maximum_msat: Option<u64>,
 	/// Set of configurable parameters that affect channel operation.
 	pub config: ChannelConfig,
+	/// The counterparty's non-HTLC balance in millisatoshis, before the
+	/// commitment transaction fee is deducted.
+	///
+	/// Derived from the channel's available balances: LDK does not expose
+	/// the counterparty balance directly, but
+	/// `inbound_capacity_msat = counterparty_balance - pending inbound
+	/// HTLCs - counterparty reserve - anchor outputs (if the counterparty
+	/// funded an anchor channel)`, which inverts exactly while the
+	/// inbound capacity is non-zero. When the counterparty balance has
+	/// fallen to/below their reserve (inbound capacity zero), the value
+	/// is instead derived from our own balance, which cannot be
+	/// saturated in that state. Added for the Nusacoin LSP orphan-channel
+	/// detection endpoint (ELNUX balance recovery).
+	pub counterparty_balance_msat: u64,
 }
 
 impl From<LdkChannelDetails> for ChannelDetails {
 	fn from(value: LdkChannelDetails) -> Self {
+		let counterparty_balance_msat = {
+			let pending_inbound_msat: u64 =
+				value.pending_inbound_htlcs.iter().map(|h| h.amount_msat).sum();
+			let pending_outbound_msat: u64 =
+				value.pending_outbound_htlcs.iter().map(|h| h.amount_msat).sum();
+			let anchors_msat = if value
+				.channel_type
+				.as_ref()
+				.map_or(false, |t| t.supports_anchors_zero_fee_htlc_tx())
+			{
+				660_000
+			} else {
+				0
+			};
+			if value.inbound_capacity_msat > 0 {
+				// Exact inversion of the inbound capacity formula; the
+				// anchor outputs are deducted from the funder's balance,
+				// so they only reduce the counterparty balance when the
+				// counterparty funded the channel (!is_outbound).
+				value.inbound_capacity_msat
+					+ value.counterparty.unspendable_punishment_reserve * 1000
+					+ pending_inbound_msat
+					+ if value.is_outbound { 0 } else { anchors_msat }
+			} else {
+				// Counterparty balance is at/below their reserve; derive
+				// it from our own balance instead.
+				let our_balance_msat = value.outbound_capacity_msat
+					+ value.unspendable_punishment_reserve.unwrap_or(0) * 1000
+					+ pending_outbound_msat
+					+ if value.is_outbound { anchors_msat } else { 0 };
+				(value.channel_value_satoshis * 1000).saturating_sub(our_balance_msat)
+			}
+		};
 		ChannelDetails {
 			channel_id: value.channel_id,
 			counterparty_node_id: value.counterparty.node_id,
@@ -452,6 +499,7 @@ impl From<LdkChannelDetails> for ChannelDetails {
 			inbound_htlc_maximum_msat: value.inbound_htlc_maximum_msat,
 			// unwrap safety: `config` is only `None` for LDK objects serialized prior to 0.0.109.
 			config: value.config.map(|c| c.into()).unwrap(),
+			counterparty_balance_msat,
 		}
 	}
 }
