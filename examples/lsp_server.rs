@@ -44,6 +44,12 @@
 //!                    TANPA env ini, API kendali NONAKTIF total (tidak
 //!                    ada thread, tidak ada port — perilaku lama tidak
 //!                    berubah). Lihat "API kendali" di akhir file.
+//!   LSP_REFUND_MAX_NUSAN - PENGAMAN WAJIB endpoint refund on-chain:
+//!                    batas maksimum nominal per refund, dalam nusan.
+//!                    Bila kosong/tidak valid/nol, endpoint refund
+//!                    NONAKTIF total (403) — token kendali yang bocor
+//!                    tidak boleh bisa menguras float. Lihat
+//!                    POST /refund-onchain di "API kendali".
 //!
 //! Dijalankan: cargo run --example lsp_server
 use ldk_node::bitcoin::Network;
@@ -258,9 +264,28 @@ fn main() {
 			match ctrl_listen_addr(&listen) {
 				Some(addr) => {
 					let ctrl_node = std::sync::Arc::clone(&node);
-					let ctrl_registry = std::sync::Arc::clone(&yatim_registry);
+					let refund_max = refund_parse_max(
+						std::env::var("LSP_REFUND_MAX_NUSAN").ok().as_deref(),
+					);
+					match refund_max {
+						Some(m) => println!(
+							"[lsp] endpoint refund on-chain AKTIF, batas maksimum {} nusan per refund",
+							m
+						),
+						None => println!(
+							"[lsp] endpoint refund on-chain NONAKTIF (LSP_REFUND_MAX_NUSAN tidak diisi/tidak valid)"
+						),
+					}
+					let ctrl_state = std::sync::Arc::new(CtrlState {
+						registry: std::sync::Arc::clone(&yatim_registry),
+						refund: std::sync::Arc::new(std::sync::Mutex::new(RefundRegistry::load(
+							std::path::Path::new(&storage).join("refund_onchain.json"),
+						))),
+						refund_max_nusan: refund_max,
+						network,
+					});
 					std::thread::spawn(move || {
-						ctrl_serve(ctrl_node, addr, token, ctrl_registry)
+						ctrl_serve(ctrl_node, addr, token, ctrl_state)
 					});
 					println!("[lsp] API kendali aktif di {}", listen);
 				},
@@ -755,6 +780,14 @@ fn main() {
 //   GET  /balances               -> {"total_onchain_balance_sats":...,
 //                                    "spendable_onchain_balance_sats":...,
 //                                    "total_anchor_channels_reserve_sats":...}
+//   POST /refund-onchain         {address, amount_nusan, reference,
+//                                 confirm?, fee_rate_sat_per_kwu?}
+//                                -> refund on-chain dari float LSP untuk
+//                                   kelebihan transfer (lihat bagian
+//                                   "Refund on-chain" di bawah). Tanpa
+//                                   confirm:true hanya validasi (dry-run).
+//                                   Mati total (403) tanpa env
+//                                   LSP_REFUND_MAX_NUSAN yang valid.
 //   GET  /channel-yatim/{node_id} -> {"node_id":"...","channels":[
 //                                    {channel_id, funding_txid,
 //                                    funding_vout, saldo_klien_nusan,
@@ -831,10 +864,20 @@ fn ctrl_parse_body(body: &[u8]) -> Result<serde_json::Value, (u16, String)> {
 		.map_err(|e| ctrl_err(400, "bad_json", &format!("body JSON tidak valid: {}", e)))
 }
 
+/// Keadaan bersama API kendali: registry yatim, registry refund
+/// idempoten, batas refund dari env, dan network node (validasi alamat).
+struct CtrlState {
+	registry: std::sync::Arc<std::sync::Mutex<YatimRegistry>>,
+	refund: std::sync::Arc<std::sync::Mutex<RefundRegistry>>,
+	refund_max_nusan: Option<u64>,
+	network: Network,
+}
+
 fn ctrl_route(
 	node: &std::sync::Arc<ldk_node::Node>, method: &str, path: &str, body: &[u8],
-	registry: &std::sync::Arc<std::sync::Mutex<YatimRegistry>>,
+	state: &CtrlState,
 ) -> (u16, String) {
+	let registry = &state.registry;
 	match (method, path) {
 		("GET", "/sehat") => ctrl_json(
 			200,
@@ -849,6 +892,7 @@ fn ctrl_route(
 		("POST", "/close-channel") => ctrl_close_channel(node, body),
 		("GET", "/balances") => ctrl_balances(node),
 		("POST", "/fail-held-htlc") => ctrl_fail_held_htlc(node, body),
+		("POST", "/refund-onchain") => ctrl_refund_onchain(node, state, body),
 		// Fase 1 — penahan HTLC (loopback saja, seperti endpoint kendali lain).
 		("GET", "/address") => match node.onchain_payment().new_address() {
 			Ok(addr) => ctrl_json(
@@ -1358,7 +1402,7 @@ fn ctrl_balances(node: &std::sync::Arc<ldk_node::Node>) -> (u16, String) {
 
 fn ctrl_serve(
 	node: std::sync::Arc<ldk_node::Node>, addr: std::net::SocketAddr, token: String,
-	registry: std::sync::Arc<std::sync::Mutex<YatimRegistry>>,
+	state: std::sync::Arc<CtrlState>,
 ) {
 	let listener = match std::net::TcpListener::bind(addr) {
 		Ok(l) => l,
@@ -1373,7 +1417,7 @@ fn ctrl_serve(
 			Ok(s) => {
 				let n = std::sync::Arc::clone(&node);
 				let t = token.clone();
-				let r = std::sync::Arc::clone(&registry);
+				let r = std::sync::Arc::clone(&state);
 				std::thread::spawn(move || ctrl_handle_conn(s, n, t, r));
 			},
 			Err(e) => println!("[lsp] API kendali accept gagal: {:?}", e),
@@ -1383,18 +1427,19 @@ fn ctrl_serve(
 
 fn ctrl_handle_conn(
 	mut stream: std::net::TcpStream, node: std::sync::Arc<ldk_node::Node>, token: String,
-	registry: std::sync::Arc<std::sync::Mutex<YatimRegistry>>,
+	state: std::sync::Arc<CtrlState>,
 ) {
 	use std::io::Write;
 	let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
 	let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-	let (status, body) = ctrl_handle_conn_inner(&mut stream, &node, &token, &registry)
+	let (status, body) = ctrl_handle_conn_inner(&mut stream, &node, &token, &state)
 		.unwrap_or_else(|| ctrl_err(400, "bad_request", "request HTTP tidak valid"));
 	let reason = match status {
 		200 => "OK",
 		400 => "Bad Request",
 		401 => "Unauthorized",
 		402 => "Payment Required",
+		403 => "Forbidden",
 		404 => "Not Found",
 		409 => "Conflict",
 		_ => "Internal Server Error",
@@ -1408,7 +1453,7 @@ fn ctrl_handle_conn(
 
 fn ctrl_handle_conn_inner(
 	stream: &mut std::net::TcpStream, node: &std::sync::Arc<ldk_node::Node>, token: &str,
-	registry: &std::sync::Arc<std::sync::Mutex<YatimRegistry>>,
+	state: &CtrlState,
 ) -> Option<(u16, String)> {
 	use std::io::Read;
 	// Baca header (dibatasi 16 KiB) sampai baris kosong.
@@ -1473,7 +1518,7 @@ fn ctrl_handle_conn_inner(
 			));
 		},
 	}
-	Some(ctrl_route(node, method, path, &body, registry))
+	Some(ctrl_route(node, method, path, &body, state))
 }
 
 // =====================================================================
@@ -1765,6 +1810,340 @@ fn ctrl_channel_yatim(
 	)
 }
 
+// =====================================================================
+// Refund on-chain: pengembalian kelebihan transfer ke alamat funding
+// LSP, dari dompet on-chain LSP sendiri (float), lewat API kendali.
+//
+// Pengaman (rancangan refund 15 Des 2026):
+// 1. Loopback + token kendali (warisan API kendali).
+// 2. Mati total (403) bila LSP_REFUND_MAX_NUSAN kosong/tidak valid/nol;
+//    nominal di atas batas ditolak. Token bocor != kunci menguras float.
+// 3. `reference` wajib dan IDEMPOTEN persisten di
+//    `<storage>/refund_onchain.json`: niat refund dicatat + disimpan
+//    atomik SEBELUM broadcast; reference yang sudah bertxid
+//    mengembalikan txid lama tanpa kirim ulang; reference tercatat
+//    tanpa txid (crash di tengah / broadcast gagal) ditolak 409 untuk
+//    diperiksa manual — tidak pernah kirim ulang membabi buta.
+//    Registry rusak saat load = endpoint menolak kirim (fail-closed).
+// 4. Tanpa `confirm: true` hanya validasi (dry-run): alamat per
+//    network, nominal vs batas, saldo spendable; tidak ada tx, tidak
+//    ada catatan registry.
+// 5. Nominal penerima tepat; fee tx ditanggung float LSP di luar
+//    nominal (cadangan anchor tidak terpakai — jaminan
+//    `send_to_address` ExactRetainingReserve). Tarif fee eksplisit
+//    opsional `fee_rate_sat_per_kwu` dicatat di registry + respons;
+//    tanpa itu estimator node (dengan fallback feerate) yang dipakai.
+// 6. Log operator mencatat reference/alamat/nominal/txid, tanpa token.
+// =====================================================================
+
+#[derive(Clone)]
+struct RefundEntry {
+	reference: String,
+	address: String,
+	amount_nusan: u64,
+	txid: Option<String>,
+	fee_rate_sat_per_kwu: Option<u64>,
+	updated_unix: u64,
+}
+
+impl RefundEntry {
+	fn to_json(&self) -> serde_json::Value {
+		serde_json::json!({
+			"reference": self.reference,
+			"address": self.address,
+			"amount_nusan": self.amount_nusan,
+			"txid": self.txid,
+			"fee_rate_sat_per_kwu": self.fee_rate_sat_per_kwu,
+			"updated_unix": self.updated_unix,
+		})
+	}
+
+	fn from_json(v: &serde_json::Value) -> Option<Self> {
+		Some(RefundEntry {
+			reference: v.get("reference")?.as_str()?.to_string(),
+			address: v.get("address")?.as_str()?.to_string(),
+			amount_nusan: v.get("amount_nusan")?.as_u64()?,
+			txid: v.get("txid").and_then(|x| x.as_str()).map(|x| x.to_string()),
+			fee_rate_sat_per_kwu: v.get("fee_rate_sat_per_kwu").and_then(|x| x.as_u64()),
+			updated_unix: v.get("updated_unix").and_then(|x| x.as_u64()).unwrap_or(0),
+		})
+	}
+}
+
+struct RefundRegistry {
+	path: std::path::PathBuf,
+	entries: HashMap<String, RefundEntry>, // kunci: reference
+	corrupt: bool,
+}
+
+impl RefundRegistry {
+	fn load(path: std::path::PathBuf) -> Self {
+		let mut entries = HashMap::new();
+		let mut corrupt = false;
+		match std::fs::read_to_string(&path) {
+			Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
+				Ok(v) => {
+					if let Some(arr) = v.get("entries").and_then(|x| x.as_array()) {
+						for item in arr {
+							match RefundEntry::from_json(item) {
+								Some(e) => {
+									entries.insert(e.reference.clone(), e);
+								},
+								None => corrupt = true,
+							}
+						}
+					} else {
+						corrupt = true;
+					}
+				},
+				Err(e) => {
+					println!(
+						"[lsp] PERINGATAN: registry refund {:?} rusak ({}), endpoint refund menolak kirim",
+						path, e
+					);
+					corrupt = true;
+				},
+			},
+			Err(_) => {}, // belum ada = pertama jalan
+		}
+		RefundRegistry { path, entries, corrupt }
+	}
+
+	/// Simpan atomik; Err = pemanggil WAJIB membatalkan kirim.
+	fn save(&self) -> std::io::Result<()> {
+		let mut list: Vec<serde_json::Value> =
+			self.entries.values().map(|e| e.to_json()).collect();
+		list.sort_by(|a, b| a["reference"].as_str().cmp(&b["reference"].as_str()));
+		let body = serde_json::json!({ "entries": list }).to_string();
+		if let Some(parent) = self.path.parent() {
+			std::fs::create_dir_all(parent)?;
+		}
+		let tmp = self.path.with_extension("json.tmp");
+		std::fs::write(&tmp, body)?;
+		std::fs::rename(&tmp, &self.path)
+	}
+}
+
+/// Parse batas refund dari env: hanya bilangan bulat > 0 yang sah.
+fn refund_parse_max(raw: Option<&str>) -> Option<u64> {
+	match raw.map(|s| s.trim().parse::<u64>()) {
+		Some(Ok(v)) if v > 0 => Some(v),
+		_ => None,
+	}
+}
+
+/// Validasi murni refund (tanpa node): batas, nominal, reference, alamat
+/// per network. Mengembalikan alamat terparse atau (status, kode, pesan).
+fn refund_validate(
+	max_nusan: Option<u64>, amount_nusan: u64, reference: &str, address_str: &str,
+	network: Network,
+) -> Result<ldk_node::bitcoin::Address, (u16, &'static str, String)> {
+	let max = match max_nusan {
+		Some(m) => m,
+		None => {
+			return Err((
+				403,
+				"refund_disabled",
+				"endpoint refund nonaktif: LSP_REFUND_MAX_NUSAN tidak diisi/tidak valid"
+					.to_string(),
+			))
+		},
+	};
+	if reference.trim().is_empty() || reference.len() > 256 {
+		return Err((
+			400,
+			"bad_reference",
+			"reference wajib diisi (maks 256 karakter), mis. txid transfer masuk".to_string(),
+		));
+	}
+	if amount_nusan == 0 {
+		return Err((400, "bad_amount", "amount_nusan wajib > 0".to_string()));
+	}
+	if amount_nusan > max {
+		return Err((
+			400,
+			"amount_over_max",
+			format!(
+				"amount_nusan {} di atas batas maksimum refund {} nusan",
+				amount_nusan, max
+			),
+		));
+	}
+	let unchecked: ldk_node::bitcoin::Address<ldk_node::bitcoin::address::NetworkUnchecked> =
+		match address_str.trim().parse() {
+			Ok(a) => a,
+			Err(e) => {
+				return Err((400, "bad_address", format!("alamat tidak valid: {}", e)));
+			},
+		};
+	match unchecked.require_network(network) {
+		Ok(a) => Ok(a),
+		Err(e) => Err((
+			400,
+			"wrong_network_address",
+			format!("alamat bukan untuk network node ini: {}", e),
+		)),
+	}
+}
+
+fn ctrl_refund_onchain(
+	node: &std::sync::Arc<ldk_node::Node>, state: &CtrlState, body: &[u8],
+) -> (u16, String) {
+	let v = match ctrl_parse_body(body) {
+		Ok(v) => v,
+		Err(e) => return e,
+	};
+	let address_str = v.get("address").and_then(|x| x.as_str()).unwrap_or("");
+	let amount_nusan = v.get("amount_nusan").and_then(|x| x.as_u64()).unwrap_or(0);
+	let reference = v.get("reference").and_then(|x| x.as_str()).unwrap_or("");
+	let confirm = v.get("confirm").and_then(|x| x.as_bool()).unwrap_or(false);
+	let fee_rate_sat_per_kwu = v.get("fee_rate_sat_per_kwu").and_then(|x| x.as_u64());
+	if let Some(fr) = fee_rate_sat_per_kwu {
+		if fr == 0 {
+			return ctrl_err(400, "bad_fee_rate", "fee_rate_sat_per_kwu wajib > 0 bila diisi");
+		}
+	}
+	let address = match refund_validate(
+		state.refund_max_nusan,
+		amount_nusan,
+		reference,
+		address_str,
+		state.network,
+	) {
+		Ok(a) => a,
+		Err((status, code, msg)) => return ctrl_err(status, code, &msg),
+	};
+	let spendable = node.list_balances().spendable_onchain_balance_sats;
+
+	// Kunci registry selama seluruh keputusan + kirim: refund bersamaan
+	// dengan reference sama tidak bisa lolos dua-duanya.
+	let mut reg = state.refund.lock().unwrap();
+	if reg.corrupt {
+		return ctrl_err(
+			500,
+			"refund_registry_corrupt",
+			"registry refund rusak; periksa file refund_onchain.json manual sebelum refund apa pun",
+		);
+	}
+	if let Some(old) = reg.entries.get(reference) {
+		return match &old.txid {
+			Some(txid) => ctrl_json(
+				200,
+				serde_json::json!({
+					"ok": true,
+					"already_refunded": true,
+					"txid": txid,
+					"address": old.address,
+					"amount_nusan": old.amount_nusan,
+					"reference": old.reference,
+				}),
+			),
+			None => ctrl_err(
+				409,
+				"refund_pending_manual_check",
+				"reference ini tercatat tanpa txid (broadcast sebelumnya gagal/terputus); periksa manual, tidak dikirim ulang otomatis",
+			),
+		};
+	}
+	if spendable <= amount_nusan {
+		return ctrl_err(
+			400,
+			"insufficient_spendable",
+			&format!(
+				"saldo spendable {} nusan tidak cukup untuk refund {} nusan + fee (cadangan anchor tidak boleh terpakai)",
+				spendable, amount_nusan
+			),
+		);
+	}
+	if !confirm {
+		return ctrl_json(
+			200,
+			serde_json::json!({
+				"ok": true,
+				"dry_run": true,
+				"address": address.to_string(),
+				"amount_nusan": amount_nusan,
+				"reference": reference,
+				"spendable_onchain_balance_sats": spendable,
+				"fee_rate_sat_per_kwu": fee_rate_sat_per_kwu,
+				"fee_paid_by": "lsp_float",
+				"note": "validasi saja, tidak ada tx; kirim ulang dengan confirm:true untuk broadcast",
+			}),
+		);
+	}
+
+	// Catat niat + simpan SEBELUM broadcast (idempoten selamat crash).
+	let entry = RefundEntry {
+		reference: reference.to_string(),
+		address: address.to_string(),
+		amount_nusan,
+		txid: None,
+		fee_rate_sat_per_kwu,
+		updated_unix: yatim_now_unix(),
+	};
+	reg.entries.insert(reference.to_string(), entry);
+	if let Err(e) = reg.save() {
+		reg.entries.remove(reference);
+		return ctrl_err(
+			500,
+			"refund_registry_save_failed",
+			&format!("gagal menyimpan registry refund, kirim dibatalkan: {}", e),
+		);
+	}
+	let fee_rate = fee_rate_sat_per_kwu.map(ldk_node::bitcoin::FeeRate::from_sat_per_kwu);
+	match node.onchain_payment().send_to_address(&address, amount_nusan, fee_rate) {
+		Ok(txid) => {
+			let txid_str = txid.to_string();
+			if let Some(e) = reg.entries.get_mut(reference) {
+				e.txid = Some(txid_str.clone());
+				e.updated_unix = yatim_now_unix();
+			}
+			if let Err(e) = reg.save() {
+				// Tx sudah disiarkan; catatan niat di disk tetap ada
+				// (tanpa txid) sehingga retry ditolak 409, bukan ganda.
+				println!(
+					"[lsp] PERINGATAN: refund {} txid {} disiarkan tapi simpan registry gagal: {}",
+					reference, txid_str, e
+				);
+			}
+			println!(
+				"[lsp] refund on-chain terkirim: reference={} alamat={} nominal={} nusan fee_rate_sat_per_kwu={:?} txid={}",
+				reference, address, amount_nusan, fee_rate_sat_per_kwu, txid_str
+			);
+			ctrl_json(
+				200,
+				serde_json::json!({
+					"ok": true,
+					"already_refunded": false,
+					"txid": txid_str,
+					"address": address.to_string(),
+					"amount_nusan": amount_nusan,
+					"reference": reference,
+					"fee_rate_sat_per_kwu": fee_rate_sat_per_kwu,
+					"fee_paid_by": "lsp_float",
+				}),
+			)
+		},
+		Err(e) => {
+			// Catatan niat SENGAJA dipertahankan: broadcast bisa saja
+			// sebenarnya sampai jaringan; operator memeriksa manual
+			// lalu menghapus entri bila memang tidak ada tx.
+			println!(
+				"[lsp] refund on-chain GAGAL broadcast: reference={} alamat={} nominal={} nusan error={:?}",
+				reference, address, amount_nusan, e
+			);
+			ctrl_err(
+				500,
+				"refund_broadcast_failed",
+				&format!(
+					"broadcast refund gagal: {:?}; reference tercatat untuk pemeriksaan manual, tidak dikirim ulang otomatis",
+					e
+				),
+			)
+		},
+	}
+}
+
 #[cfg(test)]
 mod ctrl_tests {
 	use super::*;
@@ -1863,5 +2242,84 @@ mod ctrl_tests {
 		let v: serde_json::Value = serde_json::from_str(&body).unwrap();
 		assert_eq!(v["error"], "peer_not_connected");
 		assert_eq!(v["ok"], false);
+	}
+	#[test]
+	fn refund_parse_max_hanya_positif() {
+		assert_eq!(refund_parse_max(Some("175000010000")), Some(175_000_010_000));
+		assert_eq!(refund_parse_max(Some(" 100 ")), Some(100));
+		assert_eq!(refund_parse_max(None), None);
+		assert_eq!(refund_parse_max(Some("")), None);
+		assert_eq!(refund_parse_max(Some("0")), None);
+		assert_eq!(refund_parse_max(Some("-5")), None);
+		assert_eq!(refund_parse_max(Some("abc")), None);
+	}
+
+	#[test]
+	fn refund_validate_pengaman() {
+		// Alamat mainnet anggota (checksum terverifikasi 15 Des 2026).
+		let addr = "nu1qfg7kqay52nt5j4m9we9m653hn6h0rk2uw8c93l";
+		// Tanpa batas env: mati total.
+		let e = refund_validate(None, 1000, "ref-1", addr, Network::Nusacoin).unwrap_err();
+		assert_eq!(e.0, 403);
+		assert_eq!(e.1, "refund_disabled");
+		// Di atas batas ditolak; tepat di batas lolos.
+		let e = refund_validate(Some(1000), 1001, "ref-1", addr, Network::Nusacoin).unwrap_err();
+		assert_eq!(e.1, "amount_over_max");
+		assert!(refund_validate(Some(1000), 1000, "ref-1", addr, Network::Nusacoin).is_ok());
+		// Nominal nol + reference kosong ditolak.
+		assert_eq!(
+			refund_validate(Some(1000), 0, "ref-1", addr, Network::Nusacoin).unwrap_err().1,
+			"bad_amount"
+		);
+		assert_eq!(
+			refund_validate(Some(1000), 10, " ", addr, Network::Nusacoin).unwrap_err().1,
+			"bad_reference"
+		);
+		// Alamat mainnet di node testnet ditolak; alamat rusak ditolak.
+		assert_eq!(
+			refund_validate(Some(1000), 10, "ref-1", addr, Network::NusacoinTestnet)
+				.unwrap_err()
+				.1,
+			"wrong_network_address"
+		);
+		assert_eq!(
+			refund_validate(Some(1000), 10, "ref-1", "nu1qrusak", Network::Nusacoin)
+				.unwrap_err()
+				.1,
+			"bad_address"
+		);
+	}
+
+	#[test]
+	fn refund_registry_idempoten_persisten() {
+		let dir = std::env::temp_dir()
+			.join(format!("refund-test-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		let path = dir.join("refund_onchain.json");
+		{
+			let mut reg = RefundRegistry::load(path.clone());
+			assert!(!reg.corrupt);
+			reg.entries.insert(
+				"txid-masuk-1".to_string(),
+				RefundEntry {
+					reference: "txid-masuk-1".to_string(),
+					address: "nu1qfg7kqay52nt5j4m9we9m653hn6h0rk2uw8c93l".to_string(),
+					amount_nusan: 175_000_010_000,
+					txid: Some("ab".repeat(32)),
+					fee_rate_sat_per_kwu: None,
+					updated_unix: 1,
+				},
+			);
+			reg.save().unwrap();
+		}
+		let reg = RefundRegistry::load(path.clone());
+		assert!(!reg.corrupt);
+		let e = reg.entries.get("txid-masuk-1").unwrap();
+		assert_eq!(e.amount_nusan, 175_000_010_000);
+		assert_eq!(e.txid.as_deref(), Some("ab".repeat(32).as_str()));
+		// Registry rusak = fail-closed.
+		std::fs::write(&path, "{bukan json").unwrap();
+		assert!(RefundRegistry::load(path.clone()).corrupt);
+		let _ = std::fs::remove_dir_all(&dir);
 	}
 }
