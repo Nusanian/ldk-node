@@ -1192,6 +1192,32 @@ impl Node {
 		}
 	}
 
+	/// Sapuan auto-fail intercept JIT buntu: HTLC intercept JIT yang
+	/// penerima-nya terbukti online terus-menerus melewati masa
+	/// tenggang, umurnya melewati `bound_secs`, dan channel JIT-nya
+	/// tidak kunjung lahir / HTLC tidak diteruskan, di-fail-kan
+	/// otomatis supaya dana pengirim kembali tanpa operator dan
+	/// tanpa menunggu kunci waktu 144 blok. Invoice tahan hold-SCID
+	/// penerima offline tidak disentuh; auto-fail tidak bisa dipicu
+	/// permintaan pengirim. `bound_secs == 0` mematikan aturan ini.
+	/// Mengembalikan `(failed_count, errors)`. Panggil berkala dari
+	/// loop operator, seirama `retry_pending_jit_opens`.
+	///
+	/// Requires the LSPS2 service to be configured.
+	pub fn autofail_stuck_jit_intercepts(
+		&self, bound_secs: u64,
+	) -> Result<(usize, Vec<String>), Error> {
+		match self.liquidity_source.as_ref() {
+			Some(liquidity_source) => {
+				let (failed, errors) =
+					liquidity_source.autofail_stuck_jit_intercepts(bound_secs);
+				self.forget_held_htlc_hashes(&failed);
+				Ok((failed.len(), errors))
+			},
+			None => Err(Error::LiquiditySourceUnavailable),
+		}
+	}
+
 	/// Forward every HTLC held for `counterparty_node_id` through its
 	/// (usable) channel. Returns `(released_count, error_strings)`.
 	///

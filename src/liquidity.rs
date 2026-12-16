@@ -334,6 +334,8 @@ where
 			held_htlcs: Mutex::new(HashMap::new()),
 			kv_store: Arc::clone(&self.kv_store),
 			pending_jit_opens: Mutex::new(HashMap::new()),
+			jit_scid_peers: Mutex::new(HashMap::new()),
+			jit_intercepts: Mutex::new(HashMap::new()),
 		};
 		liquidity_source.restore_hold_state();
 		Ok(liquidity_source)
@@ -462,6 +464,79 @@ pub(crate) struct PendingJitOpen {
 	user_channel_id: u128,
 }
 
+/// Satu HTLC intercept JIT (bukan hold-SCID) yang sedang menunggu
+/// channel JIT lahir / HTLC diteruskan. Dicatat saat
+/// `handle_htlc_intercepted` meneruskannya ke layanan LSPS2 supaya
+/// sweeper auto-fail bisa mengenali intercept yang BUNTU: penerima
+/// terbukti online tetapi channel tidak kunjung lahir dan HTLC tidak
+/// diteruskan melewati batas konservatif (kasus lapangan 16 Des
+/// 2026: invoice pulihan, HTLC tertahan delta 144 blok walau
+/// penerima online pil hijau, harus dilepas manual operator).
+/// Invoice tahan hold-SCID TIDAK dicatat di sini — penahan offline
+/// tidak disentuh aturan ini.
+#[derive(Debug, Clone)]
+pub(crate) struct JitIntercept {
+	intercept_id: InterceptId,
+	intercept_scid: u64,
+	/// Peer penerima dari buy request LSPS2 yang menerbitkan SCID
+	/// ini; `None` bila buy request tidak dikenal proses ini (mis.
+	/// invoice dibuat sebelum LSP restart) — tanpa peer yang dikenal,
+	/// syarat "penerima terbukti online" tidak bisa dibuktikan dan
+	/// auto-fail tidak berlaku (arah aman: tetap tertahan).
+	peer: Option<PublicKey>,
+	payment_hash: PaymentHash,
+	amount_msat: u64,
+	intercepted_at_unix_secs: u64,
+	/// Sejak kapan sweeper melihat peer terhubung terus-menerus
+	/// selagi HTLC ini masih tertahan; di-reset bila peer putus.
+	/// Melindungi balapan klaim: penerima yang baru kembali online
+	/// diberi masa tenggang penuh untuk channel JIT-nya lahir
+	/// sebelum HTLC boleh di-fail-kan.
+	peer_connected_since_unix_secs: Option<u64>,
+}
+
+/// Keputusan sweeper auto-fail untuk satu intercept JIT (fungsi
+/// murni supaya bisa diuji unit tanpa node).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum JitAutofailDecision {
+	/// Belum memenuhi syarat fail (terlalu muda / peer tidak dikenal /
+	/// peer offline / masa tenggang online belum cukup).
+	Wait,
+	/// Buntu terbukti: fail-kan sekarang.
+	Fail,
+}
+
+/// Syarat auto-fail intercept JIT buntu. Semua harus terpenuhi:
+/// peer dikenal, umur intercept >= `bound_secs`, peer terhubung
+/// terus-menerus >= `connected_grace_secs`, dan tidak ada channel
+/// usable ke peer (channel usable berarti HTLC seharusnya sudah
+/// diteruskan; bila ternyata masih tertahan, fail di level channel
+/// akan menjawab not-found dan catatan dibersihkan — tetap aman).
+/// `bound_secs == 0` mematikan aturan ini.
+pub(crate) fn jit_autofail_decision(
+	peer_known: bool, age_secs: u64, connected_for_secs: Option<u64>,
+	has_usable_channel: bool, bound_secs: u64, connected_grace_secs: u64,
+) -> JitAutofailDecision {
+	if bound_secs == 0 || !peer_known || has_usable_channel {
+		return JitAutofailDecision::Wait;
+	}
+	if age_secs < bound_secs {
+		return JitAutofailDecision::Wait;
+	}
+	match connected_for_secs {
+		Some(secs) if secs >= connected_grace_secs => JitAutofailDecision::Fail,
+		_ => JitAutofailDecision::Wait,
+	}
+}
+
+/// Masa tenggang peer-online untuk auto-fail: seperlima batas,
+/// dijepit 5..=120 detik. Batas bawaan 600 detik -> tenggang 120
+/// detik (channel JIT sah lahir dalam hitungan detik; retry
+/// pembukaan berjalan tiap putaran loop operator).
+pub(crate) fn jit_autofail_connected_grace_secs(bound_secs: u64) -> u64 {
+	(bound_secs / 5).clamp(5, 120)
+}
+
 pub(crate) struct LiquiditySource<L: Deref>
 where
 	L::Target: LdkLogger,
@@ -489,6 +564,14 @@ where
 	// sampai CLTV-nya habis walau penerima sudah online lagi.
 	// Di-retry berkala lewat `retry_pending_jit_opens`.
 	pending_jit_opens: Mutex<HashMap<PublicKey, PendingJitOpen>>,
+	// Auto-fail intercept JIT buntu: SCID intercept -> peer penerima
+	// (dicatat saat buy request LSPS2) dan tabel intercept JIT yang
+	// sedang menunggu channel lahir. Keduanya hanya di memori:
+	// sesudah restart LSP, intercept lama tidak dikenal lagi dan
+	// auto-fail tidak berlaku untuknya (arah aman; pelepas manual
+	// operator tetap ada).
+	jit_scid_peers: Mutex<HashMap<u64, PublicKey>>,
+	jit_intercepts: Mutex<HashMap<InterceptId, JitIntercept>>,
 }
 
 impl<L: Deref> LiquiditySource<L>
@@ -837,6 +920,12 @@ where
 
 					let user_channel_id: u128 = rand::rng().random();
 					let intercept_scid = self.channel_manager.get_intercept_scid();
+					// Catat pemilik SCID ini supaya sweeper auto-fail
+					// tahu peer penerima intercept JIT-nya kelak.
+					self.jit_scid_peers
+						.lock()
+						.unwrap()
+						.insert(intercept_scid, counterparty_node_id);
 
 					if let Some(payment_size_msat) = payment_size_msat {
 						// We already check this in `lightning-liquidity`, but better safe than
@@ -2133,6 +2222,125 @@ where
 		opened
 	}
 
+
+	/// Sapuan auto-fail intercept JIT buntu (dipanggil berkala dari
+	/// loop operator, seirama retry pembukaan JIT). HTLC intercept
+	/// JIT yang penerima-nya terbukti online terus-menerus melewati
+	/// masa tenggang, umurnya melewati `bound_secs`, dan channel
+	/// JIT-nya tidak kunjung lahir / HTLC tidak diteruskan,
+	/// di-fail-kan eksplisit supaya dana pengirim kembali tanpa
+	/// menunggu operator atau kunci waktu 144 blok.
+	///
+	/// Yang TIDAK disentuh: invoice tahan hold-SCID (tidak dicatat
+	/// sebagai intercept JIT), intercept yang peer-nya tidak dikenal
+	/// proses ini, dan intercept selagi penerima offline (menunggu
+	/// penerima kembali adalah perilaku JIT yang sah, dibantu retry
+	/// pembukaan). Auto-fail tidak bisa dipicu permintaan pengirim —
+	/// hanya keadaan buntu yang terverifikasi di sini.
+	///
+	/// Mengembalikan `(failed_payment_hashes, errors)`.
+	pub(crate) fn autofail_stuck_jit_intercepts(
+		&self, bound_secs: u64,
+	) -> (Vec<PaymentHash>, Vec<String>) {
+		let mut failed = Vec::new();
+		let mut errors = Vec::new();
+		if bound_secs == 0 {
+			return (failed, errors);
+		}
+		let now = std::time::SystemTime::now()
+			.duration_since(std::time::UNIX_EPOCH)
+			.map(|d| d.as_secs())
+			.unwrap_or(0);
+		let grace_secs = jit_autofail_connected_grace_secs(bound_secs);
+		let intercepts: Vec<JitIntercept> =
+			self.jit_intercepts.lock().unwrap().values().cloned().collect();
+		for mut it in intercepts {
+			let peer_connected = it.peer.map_or(false, |p| self.peer_is_connected(&p));
+			// Lacak masa online terus-menerus; putus = reset tenggang.
+			let connected_since = if peer_connected {
+				Some(it.peer_connected_since_unix_secs.unwrap_or(now))
+			} else {
+				None
+			};
+			if connected_since != it.peer_connected_since_unix_secs {
+				it.peer_connected_since_unix_secs = connected_since;
+				if let Some(entry) =
+					self.jit_intercepts.lock().unwrap().get_mut(&it.intercept_id)
+				{
+					entry.peer_connected_since_unix_secs = connected_since;
+				}
+			}
+			let has_usable_channel = it.peer.map_or(false, |p| {
+				self.channel_manager
+					.list_channels_with_counterparty(&p)
+					.into_iter()
+					.any(|c| c.is_usable)
+			});
+			let decision = jit_autofail_decision(
+				it.peer.is_some(),
+				now.saturating_sub(it.intercepted_at_unix_secs),
+				connected_since.map(|since| now.saturating_sub(since)),
+				has_usable_channel,
+				bound_secs,
+				grace_secs,
+			);
+			if decision != JitAutofailDecision::Fail {
+				continue;
+			}
+			match self.channel_manager.fail_intercepted_htlc(it.intercept_id) {
+				Ok(()) => {
+					self.jit_intercepts.lock().unwrap().remove(&it.intercept_id);
+					failed.push(it.payment_hash);
+					log_info!(
+						self.logger,
+						"[jit-autofail] HTLC intercept JIT BUNTU di-fail-kan otomatis intercept_id={:?} scid={} peer={} amount_msat={} payment_hash={} umur_detik={} online_detik={} batas_detik={}",
+						it.intercept_id.0,
+						it.intercept_scid,
+						it.peer.map(|p| p.to_string()).unwrap_or_default(),
+						it.amount_msat,
+						it.payment_hash,
+						now.saturating_sub(it.intercepted_at_unix_secs),
+						connected_since.map(|s| now.saturating_sub(s)).unwrap_or(0),
+						bound_secs
+					);
+				},
+				Err(e) => {
+					if is_intercept_not_found(&e) {
+						// Sudah diteruskan / selesai di level channel:
+						// catatan basi dibersihkan, bukan kegagalan.
+						self.jit_intercepts.lock().unwrap().remove(&it.intercept_id);
+						log_info!(
+							self.logger,
+							"[jit-autofail] intercept {:?} sudah tidak tertahan di channel (not found); catatan dibersihkan",
+							it.intercept_id.0
+						);
+					} else {
+						let msg = format!(
+							"fail_intercepted_htlc (auto-fail JIT) failed for {:?}: {:?} (tetap tertahan, dicoba lagi sapuan berikutnya)",
+							it.intercept_id.0, e
+						);
+						log_info!(self.logger, "[jit-autofail] {}", msg);
+						errors.push(msg);
+					}
+				},
+			}
+		}
+		// Pangkas catatan intercept yang sudah sangat tua dan peer-nya
+		// tidak dikenal / channel usable sudah ada: HTLC-nya hampir
+		// pasti sudah selesai lewat jalur lain; tanpa pemangkasan
+		// tabel tumbuh selamanya. Ambang longgar (24x batas) supaya
+		// intercept sah yang menunggu penerima offline lama tidak
+		// kehilangan catatan sebelum sempat dinilai sweeper.
+		{
+			let prune_age = bound_secs.saturating_mul(24);
+			let mut table = self.jit_intercepts.lock().unwrap();
+			table.retain(|_, it| {
+				now.saturating_sub(it.intercepted_at_unix_secs) < prune_age
+			});
+		}
+		(failed, errors)
+	}
+
 	pub(crate) async fn handle_htlc_intercepted(
 		&self, intercept_scid: u64, intercept_id: InterceptId, expected_outbound_amount_msat: u64,
 		payment_hash: PaymentHash,
@@ -2217,6 +2425,36 @@ where
 				entry.cltv_delta
 			);
 			return;
+		}
+		// Bukan hold-SCID: ini intercept JIT. Catat untuk sweeper
+		// auto-fail buntu sebelum diserahkan ke layanan LSPS2.
+		{
+			let peer = self.jit_scid_peers.lock().unwrap().get(&intercept_scid).copied();
+			let intercepted_at_unix_secs = std::time::SystemTime::now()
+				.duration_since(std::time::UNIX_EPOCH)
+				.map(|d| d.as_secs())
+				.unwrap_or(0);
+			self.jit_intercepts.lock().unwrap().insert(
+				intercept_id,
+				JitIntercept {
+					intercept_id,
+					intercept_scid,
+					peer,
+					payment_hash,
+					amount_msat: expected_outbound_amount_msat,
+					intercepted_at_unix_secs,
+					peer_connected_since_unix_secs: None,
+				},
+			);
+			log_info!(
+				self.logger,
+				"[jit] HTLC intercept dicatat intercept_id={:?} scid={} peer={} amount_msat={} payment_hash={}",
+				intercept_id.0,
+				intercept_scid,
+				peer.map(|p| p.to_string()).unwrap_or_else(|| "tidak-dikenal".to_string()),
+				expected_outbound_amount_msat,
+				payment_hash
+			);
 		}
 		if let Some(lsps2_service_handler) = self.liquidity_manager.lsps2_service_handler() {
 			if let Err(e) = lsps2_service_handler
@@ -2399,5 +2637,81 @@ impl LSPS1Liquidity {
 			.runtime
 			.block_on(async move { liquidity_source.lsps1_check_order_status(order_id).await })?;
 		Ok(response)
+	}
+}
+
+#[cfg(test)]
+mod jit_autofail_tests {
+	use super::*;
+
+	#[test]
+	fn buntu_penerima_online_di_fail() {
+		// Umur melewati batas, peer dikenal + online terus melewati
+		// tenggang, tidak ada channel usable: buntu terbukti.
+		assert_eq!(
+			jit_autofail_decision(true, 601, Some(121), false, 600, 120),
+			JitAutofailDecision::Fail
+		);
+	}
+
+	#[test]
+	fn jit_sah_muda_tidak_di_fail() {
+		// Channel JIT sah lahir dalam hitungan detik; intercept muda
+		// tidak boleh disentuh walau peer online.
+		assert_eq!(
+			jit_autofail_decision(true, 30, Some(30), false, 600, 120),
+			JitAutofailDecision::Wait
+		);
+	}
+
+	#[test]
+	fn penerima_baru_kembali_online_diberi_tenggang() {
+		// Intercept tua (penerima lama offline) tapi peer baru saja
+		// kembali: masa tenggang online melindungi balapan klaim.
+		assert_eq!(
+			jit_autofail_decision(true, 7200, Some(10), false, 600, 120),
+			JitAutofailDecision::Wait
+		);
+	}
+
+	#[test]
+	fn penerima_offline_tidak_di_fail() {
+		assert_eq!(
+			jit_autofail_decision(true, 7200, None, false, 600, 120),
+			JitAutofailDecision::Wait
+		);
+	}
+
+	#[test]
+	fn peer_tidak_dikenal_tidak_di_fail() {
+		// Tanpa peer yang dikenal, "penerima online" tidak terbukti.
+		assert_eq!(
+			jit_autofail_decision(false, 7200, Some(7200), false, 600, 120),
+			JitAutofailDecision::Wait
+		);
+	}
+
+	#[test]
+	fn channel_usable_tidak_di_fail() {
+		assert_eq!(
+			jit_autofail_decision(true, 7200, Some(7200), true, 600, 120),
+			JitAutofailDecision::Wait
+		);
+	}
+
+	#[test]
+	fn batas_nol_mematikan_aturan() {
+		assert_eq!(
+			jit_autofail_decision(true, 7200, Some(7200), false, 0, 120),
+			JitAutofailDecision::Wait
+		);
+	}
+
+	#[test]
+	fn tenggang_online_seperlima_batas_dijepit() {
+		assert_eq!(jit_autofail_connected_grace_secs(600), 120);
+		assert_eq!(jit_autofail_connected_grace_secs(100), 20);
+		assert_eq!(jit_autofail_connected_grace_secs(10), 5);
+		assert_eq!(jit_autofail_connected_grace_secs(3600), 120);
 	}
 }

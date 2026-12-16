@@ -415,6 +415,38 @@ fn main() {
 	// Nilai: (waktu ChannelReady, counterparty, waktu alarm terakhir).
 	let mut jit_watch: HashMap<String, (Instant, String, Option<Instant>)> = HashMap::new();
 
+	// Auto-fail intercept JIT buntu: HTLC intercept JIT yang
+	// penerima-nya online terus melewati masa tenggang tetapi
+	// channel JIT tidak kunjung lahir / HTLC tidak diteruskan
+	// melewati batas ini di-fail-kan otomatis (dana pengirim
+	// kembali tanpa operator, tanpa menunggu kunci waktu 144
+	// blok). Invoice tahan penerima offline tidak disentuh.
+	// Default konservatif 600 detik: channel JIT sah lahir dalam
+	// hitungan detik dan retry pembukaan berjalan tiap putaran,
+	// jadi 10 menit jauh di atas kebutuhan sah mana pun.
+	// LSP_JIT_AUTOFAIL_SECS=0 mematikan aturan ini.
+	let jit_autofail_secs: u64 = match std::env::var("LSP_JIT_AUTOFAIL_SECS") {
+		Ok(v) => match v.trim().parse::<u64>() {
+			Ok(n) => n,
+			Err(_) => {
+				println!(
+					"[lsp] PERINGATAN: LSP_JIT_AUTOFAIL_SECS={:?} tidak valid, memakai default 600 detik",
+					v
+				);
+				600
+			},
+		},
+		Err(_) => 600,
+	};
+	if jit_autofail_secs > 0 {
+		println!(
+			"[lsp] auto-fail intercept JIT buntu AKTIF: batas {} detik (penerima online terus + channel tidak lahir)",
+			jit_autofail_secs
+		);
+	} else {
+		println!("[lsp] auto-fail intercept JIT buntu NONAKTIF (LSP_JIT_AUTOFAIL_SECS=0)");
+	}
+
 	// Event loop: laporkan event penting, jalan sampai ada file stop
 	// (graceful shutdown agar wallet tidak korup — JANGAN kill -9)
 	let stop_file = env("LSP_STOP_FILE", "/tmp/stop-lsp");
@@ -561,6 +593,25 @@ fn main() {
 			},
 			Ok(_) => {},
 			Err(e) => println!("[lsp] [jit] retry channel JIT gagal: {:?}", e),
+		}
+		// Auto-fail intercept JIT buntu (sesudah retry pembukaan di
+		// atas, supaya channel yang baru lahir pada putaran ini
+		// sempat meneruskan HTLC-nya lebih dulu).
+		if jit_autofail_secs > 0 {
+			match node.autofail_stuck_jit_intercepts(jit_autofail_secs) {
+				Ok((n, errs)) => {
+					if n > 0 {
+						println!(
+							"[lsp] [jit-autofail] {} HTLC intercept JIT buntu di-fail-kan otomatis (dana kembali ke pengirim)",
+							n
+						);
+					}
+					for e in errs {
+						println!("[lsp] [jit-autofail] {}", e);
+					}
+				},
+				Err(e) => println!("[lsp] [jit-autofail] sapuan gagal: {:?}", e),
+			}
 		}
 		// Fase 1 — penahan HTLC, auto-release: bila ada HTLC tertahan dan
 		// peer-nya sudah kembali online (dan channel-nya usable), teruskan
