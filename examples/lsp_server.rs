@@ -551,6 +551,17 @@ fn main() {
 				}
 			}
 		}
+		// Retry pembukaan channel JIT yang gagal sesaat saat HTLC
+		// di-intercept (penerima belum terhubung di momen itu):
+		// begitu peer-nya kembali, channel dibuka dan HTLC yang
+		// tertahan diteruskan — bukan menggantung sampai CLTV habis.
+		match node.retry_pending_jit_opens() {
+			Ok(n) if n > 0 => {
+				println!("[lsp] [jit] {} channel JIT tertunda dibuka pada retry", n)
+			},
+			Ok(_) => {},
+			Err(e) => println!("[lsp] [jit] retry channel JIT gagal: {:?}", e),
+		}
 		// Fase 1 — penahan HTLC, auto-release: bila ada HTLC tertahan dan
 		// peer-nya sudah kembali online (dan channel-nya usable), teruskan
 		// sekarang. Percobaan gagal di-throttle 5 detik per peer agar tidak

@@ -333,6 +333,7 @@ where
 			hold_scids: RwLock::new(HashMap::new()),
 			held_htlcs: Mutex::new(HashMap::new()),
 			kv_store: Arc::clone(&self.kv_store),
+			pending_jit_opens: Mutex::new(HashMap::new()),
 		};
 		liquidity_source.restore_hold_state();
 		Ok(liquidity_source)
@@ -451,6 +452,16 @@ fn is_intercept_not_found(err: &APIError) -> bool {
 	matches!(err, APIError::APIMisuseError { err } if err.contains("not found"))
 }
 
+/// Satu pembukaan channel JIT yang menunggu retry: peer penerima,
+/// nominal yang harus diteruskan, dan user_channel_id dari buy
+/// request aslinya (wajib sama supaya state LSPS2 mengenali channel
+/// yang akhirnya lahir).
+#[derive(Debug, Clone)]
+pub(crate) struct PendingJitOpen {
+	amt_to_forward_msat: u64,
+	user_channel_id: u128,
+}
+
 pub(crate) struct LiquiditySource<L: Deref>
 where
 	L::Target: LdkLogger,
@@ -471,6 +482,13 @@ where
 	hold_scids: RwLock<HashMap<u64, HoldScidEntry>>,
 	held_htlcs: Mutex<HashMap<InterceptId, HeldHtlc>>,
 	kv_store: Arc<DynStore>,
+	// Pembukaan channel JIT LSPS2 yang gagal sesaat (peer penerima
+	// belum terhubung / dana sesaat kurang / create_channel gagal)
+	// saat HTLC di-intercept. Tanpa catatan ini kegagalan itu
+	// permanen: state LSPS2 tetap PendingChannelOpen, HTLC tertahan
+	// sampai CLTV-nya habis walau penerima sudah online lagi.
+	// Di-retry berkala lewat `retry_pending_jit_opens`.
+	pending_jit_opens: Mutex<HashMap<PublicKey, PendingJitOpen>>,
 }
 
 impl<L: Deref> LiquiditySource<L>
@@ -876,120 +894,25 @@ where
 				user_channel_id,
 				intercept_scid: _,
 			}) => {
-				if self.liquidity_manager.lsps2_service_handler().is_none() {
-					log_error!(self.logger, "Failed to handle LSPS2ServiceEvent as LSPS2 liquidity service was not configured.",);
-					return;
-				};
-
-				let service_config = if let Some(service_config) =
-					self.lsps2_service.as_ref().map(|s| s.service_config.clone())
-				{
-					service_config
-				} else {
-					log_error!(self.logger, "Failed to handle LSPS2ServiceEvent as LSPS2 liquidity service was not configured.",);
-					return;
-				};
-
-				let init_features = if let Some(peer_manager) =
-					self.peer_manager.read().unwrap().as_ref()
-				{
-					// Fail if we're not connected to the prospective channel partner.
-					if let Some(peer) = peer_manager.peer_by_node_id(&their_network_key) {
-						peer.init_features
-					} else {
-						// TODO: We just silently fail here. Eventually we will need to remember
-						// the pending requests and regularly retry opening the channel until we
-						// succeed.
-						log_error!(
-							self.logger,
-							"Failed to open LSPS2 channel to {} due to peer not being not connected.",
-							their_network_key,
-						);
-						return;
-					}
-				} else {
-					debug_assert!(false, "Failed to handle LSPS2ServiceEvent as peer manager isn't available. This should never happen.",);
-					log_error!(self.logger, "Failed to handle LSPS2ServiceEvent as peer manager isn't available. This should never happen.",);
-					return;
-				};
-
-				// Fail if we have insufficient onchain funds available.
-				let over_provisioning_msat = (amt_to_forward_msat
-					* service_config.channel_over_provisioning_ppm as u64)
-					/ 1_000_000;
-				// [PROBE-REPRO] fixed headroom for the 1000-sat anchor reserve + commitment-fee reservations,
-				// which the purely proportional over-provisioning cannot cover for small/medium payments.
-				let channel_amount_sats =
-					(amt_to_forward_msat + over_provisioning_msat + 2_500_000) / 1000;
-				// Raise the channel size to the configured JIT floor, if any: on
-				// small channels the commitment-fee reservation (which scales with
-				// the feerate estimator) can eat the entire forward headroom,
-				// leaving nothing to forward the initial payment with.
-				let channel_amount_sats =
-					channel_amount_sats.max(service_config.min_jit_channel_size_msat / 1000);
-				let cur_anchor_reserve_sats =
-					total_anchor_channels_reserve_sats(&self.channel_manager, &self.config);
-				let spendable_amount_sats =
-					self.wallet.get_spendable_amount_sats(cur_anchor_reserve_sats).unwrap_or(0);
-				let required_funds_sats = channel_amount_sats
-					+ self.config.anchor_channels_config.as_ref().map_or(0, |c| {
-						if init_features.supports_anchors_zero_fee_htlc_tx()
-							&& !c.trusted_peers_no_reserve.contains(&their_network_key)
-						{
-							c.per_channel_reserve_sats
-						} else {
-							0
-						}
-					});
-				if spendable_amount_sats < required_funds_sats {
-					log_error!(self.logger,
-						"Unable to create channel due to insufficient funds. Available: {}sats, Required: {}sats",
-						spendable_amount_sats, required_funds_sats
-					);
-					// TODO: We just silently fail here. Eventually we will need to remember
-					// the pending requests and regularly retry opening the channel until we
-					// succeed.
-					return;
-				}
-
-				let mut config = self.channel_manager.get_current_config().clone();
-
-				// We set these LSP-specific values during Node building, here we're making sure it's actually set.
-				debug_assert_eq!(
-					config
-						.channel_handshake_config
-						.max_inbound_htlc_value_in_flight_percent_of_channel,
-					100
-				);
-				debug_assert!(config.accept_forwards_to_priv_channels);
-
-				// We set the forwarding fee to 0 for now as we're getting paid by the channel fee.
-				//
-				// TODO: revisit this decision eventually.
-				config.channel_config.forwarding_fee_base_msat = 0;
-				config.channel_config.forwarding_fee_proportional_millionths = 0;
-
-				match self.channel_manager.create_channel(
+				if !self.try_open_jit_channel(
 					their_network_key,
-					channel_amount_sats,
-					0,
+					amt_to_forward_msat,
 					user_channel_id,
-					None,
-					Some(config),
 				) {
-					Ok(_) => {},
-					Err(e) => {
-						// TODO: We just silently fail here. Eventually we will need to remember
-						// the pending requests and regularly retry opening the channel until we
-						// succeed.
-						log_error!(
-							self.logger,
-							"Failed to open LSPS2 channel to {}: {:?}",
-							their_network_key,
-							e
-						);
-						return;
-					},
+					// Gagal sesaat bukan akhir: catat untuk di-retry
+					// berkala sampai peer penerima kembali / dana
+					// cukup. Tanpa ini HTLC tertahan sampai CLTV
+					// habis walau penerima sudah online lagi.
+					self.pending_jit_opens.lock().unwrap().insert(
+						their_network_key,
+						PendingJitOpen { amt_to_forward_msat, user_channel_id },
+					);
+					log_info!(
+						self.logger,
+						"[jit] pembukaan channel JIT untuk {} tertunda, akan di-retry (forward {}msat)",
+						their_network_key,
+						amt_to_forward_msat
+					);
 				}
 			},
 			LiquidityEvent::LSPS2Client(LSPS2ClientEvent::OpeningParametersReady {
@@ -2059,6 +1982,155 @@ where
 			);
 		}
 		dropped
+	}
+
+
+	/// Coba buka channel JIT LSPS2 untuk `their_network_key`.
+	/// `true` bila `create_channel` diterima; `false` bila gagal
+	/// sesaat (peer belum terhubung, dana sesaat kurang, atau
+	/// `create_channel` menolak) — pemanggil wajib mencatatnya ke
+	/// `pending_jit_opens` supaya di-retry, bukan menyerah.
+	fn try_open_jit_channel(
+		&self, their_network_key: PublicKey, amt_to_forward_msat: u64, user_channel_id: u128,
+	) -> bool {
+			if self.liquidity_manager.lsps2_service_handler().is_none() {
+				log_error!(self.logger, "Failed to handle LSPS2ServiceEvent as LSPS2 liquidity service was not configured.",);
+				return false;
+			};
+
+			let service_config = if let Some(service_config) =
+				self.lsps2_service.as_ref().map(|s| s.service_config.clone())
+			{
+				service_config
+			} else {
+				log_error!(self.logger, "Failed to handle LSPS2ServiceEvent as LSPS2 liquidity service was not configured.",);
+				return false;
+			};
+
+			let init_features = if let Some(peer_manager) =
+				self.peer_manager.read().unwrap().as_ref()
+			{
+				// Fail if we're not connected to the prospective channel partner.
+				if let Some(peer) = peer_manager.peer_by_node_id(&their_network_key) {
+					peer.init_features
+				} else {
+					log_error!(
+						self.logger,
+						"Failed to open LSPS2 channel to {} due to peer not being not connected.",
+						their_network_key,
+					);
+					return false;
+				}
+			} else {
+				debug_assert!(false, "Failed to handle LSPS2ServiceEvent as peer manager isn't available. This should never happen.",);
+				log_error!(self.logger, "Failed to handle LSPS2ServiceEvent as peer manager isn't available. This should never happen.",);
+				return false;
+			};
+
+			// Fail if we have insufficient onchain funds available.
+			let over_provisioning_msat = (amt_to_forward_msat
+				* service_config.channel_over_provisioning_ppm as u64)
+				/ 1_000_000;
+			// [PROBE-REPRO] fixed headroom for the 1000-sat anchor reserve + commitment-fee reservations,
+			// which the purely proportional over-provisioning cannot cover for small/medium payments.
+			let channel_amount_sats =
+				(amt_to_forward_msat + over_provisioning_msat + 2_500_000) / 1000;
+			// Raise the channel size to the configured JIT floor, if any: on
+			// small channels the commitment-fee reservation (which scales with
+			// the feerate estimator) can eat the entire forward headroom,
+			// leaving nothing to forward the initial payment with.
+			let channel_amount_sats =
+				channel_amount_sats.max(service_config.min_jit_channel_size_msat / 1000);
+			let cur_anchor_reserve_sats =
+				total_anchor_channels_reserve_sats(&self.channel_manager, &self.config);
+			let spendable_amount_sats =
+				self.wallet.get_spendable_amount_sats(cur_anchor_reserve_sats).unwrap_or(0);
+			let required_funds_sats = channel_amount_sats
+				+ self.config.anchor_channels_config.as_ref().map_or(0, |c| {
+					if init_features.supports_anchors_zero_fee_htlc_tx()
+						&& !c.trusted_peers_no_reserve.contains(&their_network_key)
+					{
+						c.per_channel_reserve_sats
+					} else {
+						0
+					}
+				});
+			if spendable_amount_sats < required_funds_sats {
+				log_error!(self.logger,
+					"Unable to create channel due to insufficient funds. Available: {}sats, Required: {}sats",
+					spendable_amount_sats, required_funds_sats
+				);
+				return false;
+			}
+
+			let mut config = self.channel_manager.get_current_config().clone();
+
+			// We set these LSP-specific values during Node building, here we're making sure it's actually set.
+			debug_assert_eq!(
+				config
+					.channel_handshake_config
+					.max_inbound_htlc_value_in_flight_percent_of_channel,
+				100
+			);
+			debug_assert!(config.accept_forwards_to_priv_channels);
+
+			// We set the forwarding fee to 0 for now as we're getting paid by the channel fee.
+			//
+			// TODO: revisit this decision eventually.
+			config.channel_config.forwarding_fee_base_msat = 0;
+			config.channel_config.forwarding_fee_proportional_millionths = 0;
+
+			match self.channel_manager.create_channel(
+				their_network_key,
+				channel_amount_sats,
+				0,
+				user_channel_id,
+				None,
+				Some(config),
+			) {
+				Ok(_) => {},
+				Err(e) => {
+					log_error!(
+						self.logger,
+						"Failed to open LSPS2 channel to {}: {:?}",
+						their_network_key,
+						e
+					);
+					return false;
+				},
+			}
+		true
+	}
+
+	/// Retry semua pembukaan channel JIT yang tertunda dan peer-nya
+	/// sudah terhubung lagi. Mengembalikan jumlah yang berhasil
+	/// dibuka pada putaran ini. Dipanggil berkala oleh operator
+	/// (loop lsp_server), seirama auto-release HTLC tertahan.
+	pub(crate) fn retry_pending_jit_opens(&self) -> usize {
+		let pending: Vec<(PublicKey, PendingJitOpen)> = self
+			.pending_jit_opens
+			.lock()
+			.unwrap()
+			.iter()
+			.map(|(k, v)| (*k, v.clone()))
+			.collect();
+		let mut opened = 0;
+		for (peer, req) in pending {
+			if !self.peer_is_connected(&peer) {
+				continue;
+			}
+			if self.try_open_jit_channel(peer, req.amt_to_forward_msat, req.user_channel_id) {
+				self.pending_jit_opens.lock().unwrap().remove(&peer);
+				opened += 1;
+				log_info!(
+					self.logger,
+					"[jit] channel JIT tertunda akhirnya dibuka untuk peer {} (forward {}msat)",
+					peer,
+					req.amt_to_forward_msat
+				);
+			}
+		}
+		opened
 	}
 
 	pub(crate) async fn handle_htlc_intercepted(

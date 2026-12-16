@@ -1179,6 +1179,19 @@ impl Node {
 		}
 	}
 
+	/// Retry pembukaan channel JIT LSPS2 yang gagal sesaat saat HTLC
+	/// di-intercept (peer penerima belum terhubung / dana sesaat
+	/// kurang). Mengembalikan jumlah channel yang berhasil dibuka
+	/// pada putaran ini. Panggil berkala dari loop operator.
+	///
+	/// Requires the LSPS2 service to be configured.
+	pub fn retry_pending_jit_opens(&self) -> Result<usize, Error> {
+		match self.liquidity_source.as_ref() {
+			Some(liquidity_source) => Ok(liquidity_source.retry_pending_jit_opens()),
+			None => Err(Error::LiquiditySourceUnavailable),
+		}
+	}
+
 	/// Forward every HTLC held for `counterparty_node_id` through its
 	/// (usable) channel. Returns `(released_count, error_strings)`.
 	///
