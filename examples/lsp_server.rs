@@ -64,6 +64,15 @@ fn env(name: &str, default: &str) -> String {
 	std::env::var(name).unwrap_or_else(|_| default.to_string())
 }
 
+/// Plafon pembayaran JIT (LSPS2 `max_payment_size_msat`): 10.000 NUX —
+/// rescale plafon JIT ke ekonomi NUX, keputusan NUX 11 Des 2026 (literal
+/// lama 0,05 NUX kebawa skala BTC). Konstanta bersama supaya endpoint
+/// `POST /check-receive` menjawab dengan plafon yang sama persis dengan
+/// yang ditegakkan LSPS2.
+const LSP_JIT_MAX_PAYMENT_MSAT: u64 = 1_000_000_000_000_000;
+/// Minimum pembayaran JIT (LSPS2 `min_payment_size_msat`): 1.000 nusan.
+const LSP_JIT_MIN_PAYMENT_MSAT: u64 = 1_000_000;
+
 /// Fase 1 — pastikan tiap peer yang terkoneksi dan punya channel usable
 /// punya hold-SCID (idempotent; mengembalikan jumlah peer yang dipastikan).
 /// Dipanggil sekali saat start dan berkala di loop: `ChannelReady` TIDAK
@@ -146,8 +155,8 @@ fn main() {
 		min_channel_opening_fee_msat: 1_000, // 1 nusan — keputusan NUX
 		min_channel_lifetime: 36, // ~54 jam @ 90 mnt/block
 		max_client_to_self_delay: 2016,
-		min_payment_size_msat: 1_000_000, // 1.000 nusan
-		max_payment_size_msat: 1_000_000_000_000_000, // 10.000 NUX — rescale plafon JIT ke ekonomi NUX, keputusan NUX 11 Des 2026 (literal lama 0,05 NUX kebawa skala BTC)
+		min_payment_size_msat: LSP_JIT_MIN_PAYMENT_MSAT,
+		max_payment_size_msat: LSP_JIT_MAX_PAYMENT_MSAT,
 		min_jit_channel_size_msat: 25_000_000, // 25.000 nusan — keputusan NUX 30 Okt 2026 (tahap awal)
 		client_trusts_lsp: true,
 	};
@@ -850,6 +859,12 @@ fn main() {
 //                                   confirm:true hanya validasi (dry-run).
 //                                   Mati total (403) tanpa env
 //                                   LSP_REFUND_MAX_NUSAN yang valid.
+//   POST /check-receive          {node_id?, invoice?, amount_msat?}
+//                                -> pagar ruang terima buyer (jalan A
+//                                   NuxP2P): bisa/tidak, ruang terima
+//                                   channel usable terbesar, jalur
+//                                   "channel"|"jit"|"tidak_bisa", alasan.
+//                                   Lihat ctrl_check_receive.
 //   GET  /channel-yatim/{node_id} -> {"node_id":"...","channels":[
 //                                    {channel_id, funding_txid,
 //                                    funding_vout, saldo_klien_nusan,
@@ -954,6 +969,7 @@ fn ctrl_route(
 		("POST", "/close-channel") => ctrl_close_channel(node, body),
 		("GET", "/balances") => ctrl_balances(node),
 		("POST", "/fail-held-htlc") => ctrl_fail_held_htlc(node, body),
+		("POST", "/check-receive") => ctrl_check_receive(node, body),
 		("POST", "/refund-onchain") => ctrl_refund_onchain(node, state, body),
 		// Fase 1 — penahan HTLC (loopback saja, seperti endpoint kendali lain).
 		("GET", "/address") => match node.onchain_payment().new_address() {
@@ -1389,6 +1405,295 @@ fn ctrl_list_channels(node: &std::sync::Arc<ldk_node::Node>) -> (u16, String) {
 		})
 		.collect();
 	ctrl_json(200, serde_json::json!({"channels": channels}))
+}
+
+// =====================================================================
+// Pagar ruang terima buyer — POST /check-receive (jalan A NuxP2P).
+//
+// Latar: trade Lightning 350 NUX macet di ujung karena channel buyer
+// penuh modal sendiri (ruang terima nol); invoice biasa buyer diteruskan
+// ke channel penuh dan HTLC menggantung sesudah rupiah berpindah.
+// Gateway NuxP2P bertanya ke sini SEBELUM escrow dikunci (saat invoice
+// buyer diserahkan + sekali lagi sebelum hold diminta). LSP satu-satunya
+// pihak yang tahu pasti saldo outbound ke channel-channel buyer dan
+// apakah invoice terdaftar intercept JIT / hold-SCID.
+//
+// Request (JSON, header X-LSP-CTRL-TOKEN seperti endpoint kendali lain):
+//   {"node_id": "<hex 66>", "amount_msat": N}
+//   {"invoice": "lnnu...", "amount_msat": N?}   (node + nominal dari
+//                                                invoice; amount_msat
+//                                                bila diisi wajib sama)
+//   Keduanya boleh diisi; node_id wajib sama dengan payee invoice.
+//   "peer_id" diterima sebagai alias "node_id".
+//
+// Response 200 (JSON):
+//   {"ok": true, "node_id": "...", "amount_msat": N,
+//    "can_receive": bool,              // ada jalur yang bisa mendarat
+//    "path": "channel"|"jit"|"tidak_bisa",
+//    "largest_usable_outbound_msat": N, // ruang terima channel usable
+//                                       // terbesar (outbound LSP)
+//    "usable_channel_count": N, "channel_count": N,
+//    "peer_known": bool, "peer_connected": bool,
+//    "jit_min_payment_msat": N, "jit_max_payment_msat": N,
+//    "invoice_kind": "hold"|"jit"|"biasa"|null,
+//    "can_receive_via_this_invoice": bool|null,
+//    "reason": "..."}
+//   "path":"jit" berarti pembayaran sebesar itu BISA mendarat lewat
+//   channel JIT baru (dalam plafon JIT) — tetapi hanya dengan invoice
+//   JIT; invoice tahan/biasa yang sudah terbit tidak berubah jadi JIT,
+//   itu dibedakan `can_receive_via_this_invoice`.
+// Error 400: bad_json, bad_node_id, bad_invoice, bad_amount,
+//   amount_mismatch, node_mismatch, missing_target.
+// =====================================================================
+
+#[derive(Debug, PartialEq)]
+struct ReceiveVerdict {
+	can_receive: bool,
+	path: &'static str,
+	largest_usable_outbound_msat: u64,
+	usable_channel_count: usize,
+	channel_count: usize,
+	reason: String,
+}
+
+/// Logika murni pagar ruang terima. `channels` = (is_usable,
+/// outbound_capacity_msat) tiap channel LSP ke node tujuan — outbound
+/// LSP adalah ruang terima buyer. Satu HTLC settle mendarat utuh di
+/// SATU channel (bukan gabungan), jadi yang menentukan adalah channel
+/// usable TERBESAR, bukan jumlahnya. Channel tidak usable (peer
+/// offline / belum ready) tidak dihitung: HTLC ke sana menggantung.
+fn check_receive_logic(
+	channels: &[(bool, u64)], amount_msat: u64, jit_min_msat: u64, jit_cap_msat: u64,
+) -> ReceiveVerdict {
+	let usable: Vec<u64> =
+		channels.iter().filter(|(u, _)| *u).map(|(_, cap)| *cap).collect();
+	let largest = usable.iter().copied().max().unwrap_or(0);
+	let base = ReceiveVerdict {
+		can_receive: false,
+		path: "tidak_bisa",
+		largest_usable_outbound_msat: largest,
+		usable_channel_count: usable.len(),
+		channel_count: channels.len(),
+		reason: String::new(),
+	};
+	if largest >= amount_msat {
+		return ReceiveVerdict {
+			can_receive: true,
+			path: "channel",
+			reason: format!(
+				"ruang terima channel usable terbesar {} msat cukup untuk {} msat",
+				largest, amount_msat
+			),
+			..base
+		};
+	}
+	if amount_msat > jit_cap_msat {
+		return ReceiveVerdict {
+			reason: format!(
+				"ruang terima terbesar {} msat kurang dari {} msat dan nominal di atas plafon JIT {} msat",
+				largest, amount_msat, jit_cap_msat
+			),
+			..base
+		};
+	}
+	if amount_msat < jit_min_msat {
+		return ReceiveVerdict {
+			reason: format!(
+				"ruang terima terbesar {} msat kurang dari {} msat dan nominal di bawah minimum JIT {} msat",
+				largest, amount_msat, jit_min_msat
+			),
+			..base
+		};
+	}
+	let sebab = if channels.is_empty() {
+		"node tujuan belum punya channel di LSP ini".to_string()
+	} else if usable.is_empty() {
+		"channel ke node tujuan ada tapi tidak ada yang usable (peer offline / belum ready)"
+			.to_string()
+	} else {
+		format!("ruang terima channel usable terbesar {} msat kurang dari {} msat", largest, amount_msat)
+	};
+	ReceiveVerdict {
+		can_receive: true,
+		path: "jit",
+		reason: format!(
+			"{}; pembayaran bisa mendarat lewat channel JIT baru (plafon JIT {} msat) dengan invoice JIT, penerima wajib online saat dibayar",
+			sebab, jit_cap_msat
+		),
+		..base
+	}
+}
+
+fn ctrl_check_receive(node: &std::sync::Arc<ldk_node::Node>, body: &[u8]) -> (u16, String) {
+	let v = match ctrl_parse_body(body) {
+		Ok(v) => v,
+		Err(e) => return e,
+	};
+	let body_node = match v.get("node_id").or_else(|| v.get("peer_id")) {
+		None => None,
+		Some(x) => match x
+			.as_str()
+			.and_then(|s| ldk_node::bitcoin::secp256k1::PublicKey::from_str(s.trim()).ok())
+		{
+			Some(pk) => Some(pk),
+			None => {
+				return ctrl_err(400, "bad_node_id", "node_id harus hex 66 karakter (node id)")
+			},
+		},
+	};
+	// amount_msat: number atau string desimal (gateway mengirim
+	// string, konvensi int64-safe koordinator).
+	let body_amount = match v.get("amount_msat") {
+		None => None,
+		Some(x) => {
+			let parsed = x.as_u64().or_else(|| {
+				x.as_str().and_then(|s| s.trim().parse::<u64>().ok())
+			});
+			match parsed {
+				Some(a) if a > 0 => Some(a),
+				_ => return ctrl_err(400, "bad_amount", "amount_msat wajib bilangan >0"),
+			}
+		},
+	};
+
+	// Invoice (opsional): payee = node tujuan, nominal + klasifikasi
+	// route hint (hold-SCID terdaftar / intercept JIT / biasa).
+	let mut invoice_kind: Option<&'static str> = None;
+	let mut target = body_node;
+	let mut amount_msat = body_amount;
+	if let Some(inv_str) = v.get("invoice") {
+		let inv_str = match inv_str.as_str() {
+			Some(s) => s.trim(),
+			None => return ctrl_err(400, "bad_invoice", "invoice harus string bolt11"),
+		};
+		let invoice: ldk_node::lightning_invoice::Bolt11Invoice = match inv_str.parse() {
+			Ok(i) => i,
+			Err(e) => {
+				return ctrl_err(400, "bad_invoice", &format!("invoice tidak valid: {:?}", e))
+			},
+		};
+		let payee = invoice.recover_payee_pub_key();
+		if let Some(bn) = body_node {
+			if bn != payee {
+				return ctrl_err(
+					400,
+					"node_mismatch",
+					"node_id tidak sama dengan payee invoice",
+				);
+			}
+		}
+		target = Some(payee);
+		if let Some(inv_amount) = invoice.amount_milli_satoshis() {
+			if let Some(ba) = body_amount {
+				if ba != inv_amount {
+					return ctrl_err(
+						400,
+						"amount_mismatch",
+						"amount_msat tidak sama dengan nominal invoice",
+					);
+				}
+			}
+			amount_msat = Some(inv_amount);
+		}
+		let channels_now = node.list_channels();
+		let hold_scids = node.list_hold_scids().unwrap_or_default();
+		let mut kind = "biasa";
+		for hint in invoice.route_hints() {
+			for hop in &hint.0 {
+				if hop.src_node_id != node.node_id() {
+					continue;
+				}
+				if hold_scids.iter().any(|(scid, peer, _)| *scid == hop.short_channel_id && *peer == payee) {
+					kind = "hold";
+				} else if channels_now.iter().any(|ch| {
+					ch.counterparty_node_id == payee
+						&& (ch.short_channel_id == Some(hop.short_channel_id)
+							|| ch.outbound_scid_alias == Some(hop.short_channel_id))
+				}) {
+					// Hint ke channel asli yang sudah ada: invoice biasa.
+					kind = "biasa";
+				} else if kind != "hold" {
+					// Hint via LSP ini dengan SCID tak dikenal: intercept JIT.
+					kind = "jit";
+				}
+			}
+		}
+		invoice_kind = Some(kind);
+	}
+
+	let target = match target {
+		Some(t) => t,
+		None => {
+			return ctrl_err(
+				400,
+				"missing_target",
+				"node_id atau invoice wajib diisi",
+			)
+		},
+	};
+	let amount_msat = match amount_msat {
+		Some(a) if a > 0 => a,
+		_ => return ctrl_err(400, "bad_amount", "amount_msat wajib diisi (>0)"),
+	};
+
+	let channels: Vec<(bool, u64)> = node
+		.list_channels()
+		.into_iter()
+		.filter(|ch| ch.counterparty_node_id == target)
+		.map(|ch| (ch.is_usable, ch.outbound_capacity_msat))
+		.collect();
+	let peer_connected =
+		node.list_peers().iter().any(|p| p.node_id == target && p.is_connected);
+	let peer_known = !channels.is_empty()
+		|| peer_connected
+		|| node
+			.list_hold_scids()
+			.map(|list| list.iter().any(|(_, peer, _)| *peer == target))
+			.unwrap_or(false);
+
+	let verdict = check_receive_logic(
+		&channels,
+		amount_msat,
+		LSP_JIT_MIN_PAYMENT_MSAT,
+		LSP_JIT_MAX_PAYMENT_MSAT,
+	);
+	let can_via_invoice: Option<bool> = invoice_kind.map(|kind| match verdict.path {
+		"channel" => true,
+		"jit" => kind == "jit",
+		_ => false,
+	});
+	let mut reason = verdict.reason.clone();
+	if verdict.path == "jit" {
+		match invoice_kind {
+			Some("hold") => reason.push_str(
+				"; invoice tahan ini tidak membuka channel — buyer perlu invoice JIT baru",
+			),
+			Some("biasa") => reason.push_str(
+				"; invoice biasa ini akan menggantung di channel penuh — buyer perlu invoice JIT baru",
+			),
+			_ => {},
+		}
+	}
+	ctrl_json(
+		200,
+		serde_json::json!({
+			"ok": true,
+			"node_id": target.to_string(),
+			"amount_msat": amount_msat,
+			"can_receive": verdict.can_receive,
+			"path": verdict.path,
+			"largest_usable_outbound_msat": verdict.largest_usable_outbound_msat,
+			"usable_channel_count": verdict.usable_channel_count,
+			"channel_count": verdict.channel_count,
+			"peer_known": peer_known,
+			"peer_connected": peer_connected,
+			"jit_min_payment_msat": LSP_JIT_MIN_PAYMENT_MSAT,
+			"jit_max_payment_msat": LSP_JIT_MAX_PAYMENT_MSAT,
+			"invoice_kind": invoice_kind,
+			"can_receive_via_this_invoice": can_via_invoice,
+			"reason": reason,
+		}),
+	)
 }
 
 fn ctrl_close_channel(node: &std::sync::Arc<ldk_node::Node>, body: &[u8]) -> (u16, String) {
@@ -2230,6 +2535,73 @@ mod ctrl_tests {
 		assert!(ctrl_listen_addr("163.245.193.102:19738").is_none());
 		assert!(ctrl_listen_addr("localhost:19738").is_none());
 		assert!(ctrl_listen_addr("bukan-alamat").is_none());
+	}
+
+	// Pagar ruang terima buyer: min JIT 1.000 nusan, plafon 10.000 NUX.
+	const JIT_MIN: u64 = LSP_JIT_MIN_PAYMENT_MSAT;
+	const JIT_CAP: u64 = LSP_JIT_MAX_PAYMENT_MSAT;
+
+	#[test]
+	fn check_receive_channel_penuh_dan_lapang_pakai_terbesar() {
+		// Satu channel penuh (ruang 0), satu lapang: yang menentukan
+		// channel usable terbesar, bukan gabungan dan bukan yang penuh.
+		let channels = [(true, 0), (true, 400_000_000)];
+		let v = check_receive_logic(&channels, 350_000_000, JIT_MIN, JIT_CAP);
+		assert!(v.can_receive);
+		assert_eq!(v.path, "channel");
+		assert_eq!(v.largest_usable_outbound_msat, 400_000_000);
+		assert_eq!(v.usable_channel_count, 2);
+		assert_eq!(v.channel_count, 2);
+		// Gabungan dua channel cukup tapi tak satu pun cukup sendiri:
+		// HTLC utuh tidak bisa dipecah ke dua channel -> jalur JIT.
+		let channels = [(true, 200_000_000), (true, 200_000_000)];
+		let v = check_receive_logic(&channels, 350_000_000, JIT_MIN, JIT_CAP);
+		assert_eq!(v.path, "jit");
+		assert_eq!(v.largest_usable_outbound_msat, 200_000_000);
+	}
+
+	#[test]
+	fn check_receive_semua_penuh_jit_atau_tidak_bisa() {
+		// Kasus trade 350: channel penuh modal sendiri, ruang nol.
+		let channels = [(true, 0)];
+		let v = check_receive_logic(&channels, 350_000_000, JIT_MIN, JIT_CAP);
+		assert!(v.can_receive);
+		assert_eq!(v.path, "jit");
+		assert_eq!(v.largest_usable_outbound_msat, 0);
+		// Di atas plafon JIT: tidak bisa, walau channel ada.
+		let v = check_receive_logic(&channels, JIT_CAP + 1, JIT_MIN, JIT_CAP);
+		assert!(!v.can_receive);
+		assert_eq!(v.path, "tidak_bisa");
+		// Di bawah minimum JIT dan ruang kurang: tidak bisa.
+		let v = check_receive_logic(&channels, JIT_MIN - 1, JIT_MIN, JIT_CAP);
+		assert!(!v.can_receive);
+		assert_eq!(v.path, "tidak_bisa");
+		// Channel lapang tapi tidak usable (peer offline) tidak dihitung.
+		let channels = [(false, 400_000_000)];
+		let v = check_receive_logic(&channels, 350_000_000, JIT_MIN, JIT_CAP);
+		assert_eq!(v.path, "jit");
+		assert_eq!(v.largest_usable_outbound_msat, 0);
+		assert_eq!(v.usable_channel_count, 0);
+		assert_eq!(v.channel_count, 1);
+	}
+
+	#[test]
+	fn check_receive_node_tak_dikenal_jit_dalam_plafon() {
+		// Belum ada channel sama sekali: JIT mungkin selama nominal
+		// dalam [min, plafon] JIT.
+		let v = check_receive_logic(&[], 350_000_000, JIT_MIN, JIT_CAP);
+		assert!(v.can_receive);
+		assert_eq!(v.path, "jit");
+		assert_eq!(v.largest_usable_outbound_msat, 0);
+		assert_eq!(v.channel_count, 0);
+		let v = check_receive_logic(&[], JIT_CAP, JIT_MIN, JIT_CAP);
+		assert_eq!(v.path, "jit");
+		let v = check_receive_logic(&[], JIT_CAP + 1, JIT_MIN, JIT_CAP);
+		assert!(!v.can_receive);
+		assert_eq!(v.path, "tidak_bisa");
+		// Pas sebesar ruang terima: cukup lewat channel.
+		let v = check_receive_logic(&[(true, 350_000_000)], 350_000_000, JIT_MIN, JIT_CAP);
+		assert_eq!(v.path, "channel");
 	}
 
 	fn yatim_entry(ucid: &str, node: &str, saldo: u64) -> YatimEntry {
